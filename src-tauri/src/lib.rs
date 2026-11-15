@@ -189,6 +189,29 @@ async fn send_spoken(
     .await
 }
 
+/// Append one diagnostic line to the app log (`~/Library/Logs/com.amoslabs.desktop/amos.log`
+/// on a Mac). Nothing said or heard is written here, only what the app did.
+#[tauri::command]
+fn log_line(app: tauri::AppHandle, line: String) {
+    use std::io::Write;
+    let Ok(dir) = app.path().app_log_dir() else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("amos.log"))
+    {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let line: String = line.chars().take(500).collect();
+        let _ = writeln!(file, "{now} {line}");
+    }
+}
+
 /// Save a file the assistant made to `path`.
 #[tauri::command]
 async fn download_file(
@@ -277,6 +300,7 @@ pub fn run() {
             send_event,
             attach_file,
             send_spoken,
+            log_line,
             download_file,
             decide_approval
         ])

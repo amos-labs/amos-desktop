@@ -16,6 +16,12 @@ export type ListenerOptions = {
   onState: (state: ListenState) => void;
   /** True while AMOS is speaking: it then takes a clearer voice to start. */
   amosSpeaking: () => boolean;
+  /** The microphone level (0..1), a few times a second. */
+  onLevel?: (level: number) => void;
+  /** Something is wrong that the person should hear about. */
+  onProblem?: (sentence: string) => void;
+  /** Diagnostic lines for the app log. */
+  log?: (line: string) => void;
 };
 
 const TARGET_RATE = 24000;
@@ -151,13 +157,41 @@ export class Listener {
     return this.stream !== null;
   }
 
+  /** Call straight from the click: the audio is created before any wait, so
+   * the browser counts it as started by the person and lets it run. */
   async start(): Promise<void> {
     if (this.stream) return;
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
-    });
+    const log = this.options.log ?? (() => undefined);
     const context = new AudioContext();
-    await context.audioWorklet.addModule("/mic-worklet.js");
+    const resumed = context.resume();
+    log(`mic: secure=${window.isSecureContext} mediaDevices=${!!navigator.mediaDevices} context=${context.state} rate=${context.sampleRate}`);
+    if (!navigator.mediaDevices?.getUserMedia) {
+      void context.close();
+      throw new Error("this window cannot use the microphone (no mediaDevices)");
+    }
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+      });
+    } catch (error) {
+      void context.close();
+      log(`mic: getUserMedia failed ${String(error)}`);
+      throw error;
+    }
+    const track = stream.getAudioTracks()[0];
+    log(`mic: track=${track?.label ?? "none"} state=${track?.readyState} muted=${track?.muted}`);
+    await resumed.catch(() => undefined);
+    try {
+      await context.audioWorklet.addModule("/mic-worklet.js");
+    } catch (error) {
+      log(`mic: worklet failed ${String(error)}`);
+      stream.getTracks().forEach((t) => t.stop());
+      void context.close();
+      throw error;
+    }
+    if (context.state !== "running") await context.resume().catch(() => undefined);
+    log(`mic: context=${context.state}`);
     const source = context.createMediaStreamSource(stream);
     const node = new AudioWorkletNode(context, "mic-tap");
     const gate = new SpeechGate(context.sampleRate, {
@@ -171,7 +205,26 @@ export class Listener {
       },
       strict: this.options.amosSpeaking,
     });
-    node.port.onmessage = (event: MessageEvent<Float32Array>) => gate.feed(event.data);
+    let blocks = 0;
+    let peak = 0;
+    let lastLevel = 0;
+    node.port.onmessage = (event: MessageEvent<Float32Array>) => {
+      blocks++;
+      const level = rms(event.data);
+      peak = Math.max(peak, level);
+      const now = performance.now();
+      if (now - lastLevel > 80) {
+        lastLevel = now;
+        this.options.onLevel?.(level);
+      }
+      gate.feed(event.data);
+    };
+    // If no sound arrives, say so instead of sitting there "listening".
+    setTimeout(() => {
+      if (this.node !== node) return;
+      log(`mic: after 2s blocks=${blocks} peak=${peak.toFixed(4)} context=${context.state}`);
+      if (blocks === 0) this.options.onProblem?.("No sound is coming from the microphone.");
+    }, 2000);
     source.connect(node);
     // The tap produces no sound; it is connected only so it keeps running.
     const mute = context.createGain();

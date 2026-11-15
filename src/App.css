@@ -103,3 +103,6 @@ footer textarea {
 button.mic { min-width: 104px; }
 button.mic.listening { border-color: var(--accent); color: var(--accent); }
 button.mic.hearing { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+button.mic { position: relative; overflow: hidden; }
+.level { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: transparent; }
+.level span { display: block; height: 100%; background: currentColor; transition: width 80ms linear; }

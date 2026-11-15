@@ -46,7 +46,10 @@ export default function App() {
   const bottom = useRef<HTMLDivElement>(null);
   const [listenState, setListenState] = useState<ListenState>("off");
   const listener = useRef<Listener | null>(null);
+  const [level, setLevel] = useState(0);
+  const autoStarted = useRef(false);
 
+  const diag = useCallback((line: string) => void invoke("log_line", { line }).catch(() => undefined), []);
   const add = useCallback((item: Item) => setItems((all) => [...all, item]), []);
   const update = useCallback(
     (key: string, change: (item: Item) => Item) =>
@@ -160,19 +163,34 @@ export default function App() {
     setSignedIn(false);
   }
 
-  async function startConversation() {
+  async function startConversation(chosen: "included" | "frontier" = model) {
     setBusy(true);
     setError(null);
     player.current.unlock();
     try {
       seen.current = new Set();
       setItems([]);
-      await invoke("start_conversation", { model, speak });
+      await invoke("start_conversation", { model: chosen, speak });
     } catch (e) {
       setError(String(e));
     } finally {
       setBusy(false);
     }
+  }
+
+  // Signed in means talking: open a conversation straight away.
+  useEffect(() => {
+    if (signedIn && !autoStarted.current) {
+      autoStarted.current = true;
+      void startConversation();
+    }
+    if (!signedIn) autoStarted.current = false;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [signedIn]);
+
+  async function chooseModel(next: "included" | "frontier") {
+    setModel(next);
+    await startConversation(next);
   }
 
   async function toggleSpeak() {
@@ -199,28 +217,39 @@ export default function App() {
       const key = `spoken-${Date.now()}`;
       add({ kind: "me", key, text: "…" });
       try {
+        diag(`spoken: sending ${pcm.length} bytes`);
         const out = await invoke<{ heard: boolean; text?: string; sentence?: string }>("send_spoken", pcm);
+        diag(`spoken: heard=${out.heard} chars=${out.text?.length ?? 0}`);
         if (out.heard && out.text) {
           update(key, () => ({ kind: "me", key, text: out.text! }));
         } else {
           update(key, () => ({ kind: "note", key, text: out.sentence ?? "I didn't catch that." }));
         }
       } catch (e) {
+        diag(`spoken: failed ${String(e)}`);
         update(key, () => ({ kind: "note", key, text: String(e), error: true }));
       }
     },
-    [add, update],
+    [add, update, diag],
   );
 
   useEffect(() => {
     listener.current = new Listener({
       onSpeechStart: () => void interruptPlayback(),
       onClip: (pcm) => void sendSpoken(pcm),
-      onState: setListenState,
+      onState: (state) => {
+        setListenState(state);
+        if (state === "off") setLevel(0);
+        diag(`mic: state=${state}`);
+      },
       amosSpeaking: () => player.current.speaking(),
+      onLevel: setLevel,
+      onProblem: (sentence) =>
+        add({ kind: "note", key: `mic-${Date.now()}`, text: sentence, error: true }),
+      log: diag,
     });
     return () => listener.current?.stop();
-  }, [interruptPlayback, sendSpoken]);
+  }, [interruptPlayback, sendSpoken, add, diag]);
 
   async function toggleMic() {
     const mic = listener.current;
@@ -336,14 +365,17 @@ export default function App() {
           <label className="switch">
             <input type="checkbox" checked={speak} onChange={toggleSpeak} /> Speak replies
           </label>
-          {!live && (
-            <select value={model} onChange={(e) => setModel(e.target.value as "included" | "frontier")}>
-              <option value="included">Included model</option>
-              <option value="frontier">Frontier model</option>
-            </select>
-          )}
-          <button onClick={startConversation} disabled={busy}>
-            {live ? "New conversation" : "Start"}
+          <select
+            value={model}
+            disabled={busy}
+            title="Changing the model starts a new conversation"
+            onChange={(e) => void chooseModel(e.target.value as "included" | "frontier")}
+          >
+            <option value="included">Included model</option>
+            <option value="frontier">Frontier model</option>
+          </select>
+          <button onClick={() => void startConversation()} disabled={busy}>
+            New conversation
           </button>
           <button className="quiet" onClick={signOut}>
             Sign out
@@ -354,9 +386,10 @@ export default function App() {
       {error && <div className="banner error">{error}</div>}
 
       <section className="log" aria-live="polite">
-        {!live && items.length === 0 && (
+        {items.length === 0 && (
           <div className="empty">
-            <p>Start a conversation, then ask or tell AMOS anything about the company.</p>
+            <p>{live ? "Press Talk and speak, or type below." : busy ? "Connecting…" : "Not connected."}</p>
+            {!live && !busy && <button onClick={() => void startConversation()}>Try again</button>}
           </div>
         )}
         {items.map((item) => {
@@ -461,13 +494,18 @@ export default function App() {
           aria-pressed={listenState !== "off"}
         >
           {listenState === "off" ? "Talk" : listenState === "hearing" ? "Hearing you…" : "Listening"}
+          {listenState !== "off" && (
+            <span className="level" aria-hidden="true">
+              <span style={{ width: `${Math.min(100, Math.round(level * 1200))}%` }} />
+            </span>
+          )}
         </button>
         <button className="quiet" onClick={attach} disabled={!live} title="Attach a file">
           Attach
         </button>
         <textarea
           value={draft}
-          placeholder={live ? "Ask or tell AMOS something" : "Start a conversation first"}
+          placeholder={live ? "Ask or tell AMOS something" : "Connecting…"}
           disabled={!live}
           rows={2}
           onChange={(e) => setDraft(e.target.value)}
