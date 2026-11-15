@@ -159,6 +159,36 @@ async fn attach_file(state: State<'_, AppState>, path: String) -> Result<Value, 
     .await
 }
 
+/// The person spoke: send one clip (24 kHz mono signed-16 PCM, as the raw
+/// invoke body) to be heard and answered. Returns what AMOS heard.
+#[tauri::command]
+async fn send_spoken(
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<Value, String> {
+    let tauri::ipc::InvokeBody::Raw(pcm) = request.body() else {
+        return Err("the clip must be sent as raw bytes".into());
+    };
+    let pcm = pcm.clone();
+    let session = session_id(&state).await?;
+    reply(
+        reqwest::Client::new()
+            .post(format!(
+                "{}/api/v1/companion/sessions/{session}/spoken",
+                base_url()
+            ))
+            .bearer_auth(bearer().await?)
+            .header("x-sample-rate", "24000")
+            .header("x-channels", "1")
+            .header("x-encoding", "pcm_s16le")
+            .body(pcm)
+            .send()
+            .await
+            .map_err(unreachable_error)?,
+    )
+    .await
+}
+
 /// Save a file the assistant made to `path`.
 #[tauri::command]
 async fn download_file(
@@ -246,6 +276,7 @@ pub fn run() {
             start_conversation,
             send_event,
             attach_file,
+            send_spoken,
             download_file,
             decide_approval
         ])

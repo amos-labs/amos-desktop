@@ -20,7 +20,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-src 'self' about:; connect-src ipc: http://ipc.localhost"
+      "csp": "default-src 'self'; script-src 'self'; worker-src 'self'; media-src 'self' blob: mediastream:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-src 'self' about:; connect-src ipc: http://ipc.localhost"
     }
   },
   "bundle": {
@@ -37,6 +37,9 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "macOS": {
+      "entitlements": "Entitlements.plist"
+    }
   }
 }

@@ -1,0 +1,198 @@
+// Hands-free listening. The microphone runs with the system's echo
+// cancellation, so AMOS's own voice is not heard as the person. A simple
+// level detector with a moving noise floor decides when someone starts and
+// stops talking:
+//   - start: louder than the floor for a moment -> `onSpeechStart` (the app
+//     uses it to stop AMOS talking, as a person would when interrupted);
+//   - stop: quiet for a while -> the clip, with a little lead-in, goes to
+//     `onClip` as 24 kHz mono signed-16 PCM.
+// Nothing is recorded between utterances.
+
+export type ListenState = "off" | "listening" | "hearing";
+
+export type ListenerOptions = {
+  onSpeechStart: () => void;
+  onClip: (pcm: Uint8Array) => void;
+  onState: (state: ListenState) => void;
+  /** True while AMOS is speaking: it then takes a clearer voice to start. */
+  amosSpeaking: () => boolean;
+};
+
+const TARGET_RATE = 24000;
+const START_MS = 160; // this long above the threshold starts an utterance
+const END_MS = 850; // this long of quiet ends it
+const LEAD_MS = 300; // kept from just before the start
+const MIN_SPEECH_MS = 300; // shorter bursts are coughs and clicks
+const MAX_CLIP_MS = 55_000; // the platform takes 60 s; send long speech in parts
+
+export function rms(block: Float32Array): number {
+  let sum = 0;
+  for (let i = 0; i < block.length; i++) sum += block[i] * block[i];
+  return Math.sqrt(sum / Math.max(1, block.length));
+}
+
+/** Resample to 24 kHz and encode as little-endian signed 16-bit. */
+export function toPcm24k(samples: Float32Array, rate: number): Uint8Array {
+  const count = Math.max(0, Math.floor((samples.length * TARGET_RATE) / rate));
+  const out = new DataView(new ArrayBuffer(count * 2));
+  const step = rate / TARGET_RATE;
+  for (let i = 0; i < count; i++) {
+    const at = i * step;
+    const low = Math.floor(at);
+    const high = Math.min(low + 1, samples.length - 1);
+    const value = samples[low] + (samples[high] - samples[low]) * (at - low);
+    const clipped = Math.max(-1, Math.min(1, value));
+    out.setInt16(i * 2, Math.round(clipped * 32767), true);
+  }
+  return new Uint8Array(out.buffer);
+}
+
+function join(blocks: Float32Array[]): Float32Array {
+  const total = blocks.reduce((n, b) => n + b.length, 0);
+  const out = new Float32Array(total);
+  let at = 0;
+  for (const block of blocks) {
+    out.set(block, at);
+    at += block.length;
+  }
+  return out;
+}
+
+type GateEvents = {
+  start: () => void;
+  clip: (samples: Float32Array) => void;
+  strict: () => boolean;
+};
+
+/** The speech detector on its own, so it can be tested without a microphone. */
+export class SpeechGate {
+  private floor = 0.004;
+  private loudMs = 0;
+  private quietMs = 0;
+  private speechMs = 0;
+  private lead: Float32Array[] = [];
+  private leadMs = 0;
+  private clip: Float32Array[] = [];
+  private clipMs = 0;
+  speaking = false;
+  private rate: number;
+  private events: GateEvents;
+
+  constructor(rate: number, events: GateEvents) {
+    this.rate = rate;
+    this.events = events;
+  }
+
+  feed(block: Float32Array): void {
+    const ms = (block.length / this.rate) * 1000;
+    const level = rms(block);
+    const strict = this.events.strict();
+    const threshold = Math.max(strict ? 0.035 : 0.012, this.floor * (strict ? 5 : 3));
+    const loud = level > threshold;
+    if (!this.speaking) {
+      // The floor follows the room while nobody is talking.
+      this.floor = this.floor * 0.98 + Math.min(level, 0.05) * 0.02;
+      this.lead.push(block);
+      this.leadMs += ms;
+      while (this.leadMs > LEAD_MS && this.lead.length > 1) {
+        this.leadMs -= (this.lead.shift()!.length / this.rate) * 1000;
+      }
+      this.loudMs = loud ? this.loudMs + ms : 0;
+      if (this.loudMs >= START_MS) {
+        this.speaking = true;
+        this.clip = [...this.lead];
+        this.clipMs = this.leadMs;
+        this.speechMs = this.loudMs;
+        this.quietMs = 0;
+        this.lead = [];
+        this.leadMs = 0;
+        this.events.start();
+      }
+      return;
+    }
+    this.clip.push(block);
+    this.clipMs += ms;
+    if (loud) {
+      this.speechMs += ms;
+      this.quietMs = 0;
+    } else {
+      this.quietMs += ms;
+    }
+    if (this.quietMs >= END_MS || this.clipMs >= MAX_CLIP_MS) this.finish();
+  }
+
+  /** End the utterance now (also used when listening is turned off). */
+  finish(): void {
+    if (!this.speaking) return;
+    const samples = join(this.clip);
+    const enough = this.speechMs >= MIN_SPEECH_MS;
+    this.speaking = false;
+    this.clip = [];
+    this.clipMs = 0;
+    this.loudMs = 0;
+    this.quietMs = 0;
+    this.speechMs = 0;
+    if (enough) this.events.clip(samples);
+  }
+}
+
+export class Listener {
+  private context: AudioContext | null = null;
+  private stream: MediaStream | null = null;
+  private node: AudioWorkletNode | null = null;
+  private gate: SpeechGate | null = null;
+  private options: ListenerOptions;
+
+  constructor(options: ListenerOptions) {
+    this.options = options;
+  }
+
+  get on(): boolean {
+    return this.stream !== null;
+  }
+
+  async start(): Promise<void> {
+    if (this.stream) return;
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+    });
+    const context = new AudioContext();
+    await context.audioWorklet.addModule("/mic-worklet.js");
+    const source = context.createMediaStreamSource(stream);
+    const node = new AudioWorkletNode(context, "mic-tap");
+    const gate = new SpeechGate(context.sampleRate, {
+      start: () => {
+        this.options.onState("hearing");
+        this.options.onSpeechStart();
+      },
+      clip: (samples) => {
+        this.options.onState("listening");
+        this.options.onClip(toPcm24k(samples, context.sampleRate));
+      },
+      strict: this.options.amosSpeaking,
+    });
+    node.port.onmessage = (event: MessageEvent<Float32Array>) => gate.feed(event.data);
+    source.connect(node);
+    // The tap produces no sound; it is connected only so it keeps running.
+    const mute = context.createGain();
+    mute.gain.value = 0;
+    node.connect(mute).connect(context.destination);
+    this.context = context;
+    this.stream = stream;
+    this.node = node;
+    this.gate = gate;
+    this.options.onState("listening");
+  }
+
+  stop(): void {
+    this.gate?.finish();
+    this.node?.disconnect();
+    this.stream?.getTracks().forEach((track) => track.stop());
+    void this.context?.close();
+    this.context = null;
+    this.stream = null;
+    this.node = null;
+    this.gate = null;
+    this.options.onState("off");
+  }
+}

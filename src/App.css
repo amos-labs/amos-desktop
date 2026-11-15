@@ -99,3 +99,7 @@ footer textarea {
   flex: 1; resize: none; border: 1px solid var(--line); border-radius: 10px;
   padding: 8px 10px; background: var(--bg);
 }
+
+button.mic { min-width: 104px; }
+button.mic.listening { border-color: var(--accent); color: var(--accent); }
+button.mic.hearing { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }

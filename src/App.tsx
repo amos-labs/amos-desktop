@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { Markdown } from "./Markdown";
 import { VoicePlayer, type AudioFrame } from "./voice";
+import { Listener, type ListenState } from "./listen";
 import "./App.css";
 
 type Item =
@@ -43,6 +44,8 @@ export default function App() {
   const player = useRef(new VoicePlayer());
   const seen = useRef(new Set<number>());
   const bottom = useRef<HTMLDivElement>(null);
+  const [listenState, setListenState] = useState<ListenState>("off");
+  const listener = useRef<Listener | null>(null);
 
   const add = useCallback((item: Item) => setItems((all) => [...all, item]), []);
   const update = useCallback(
@@ -150,6 +153,7 @@ export default function App() {
   }
 
   async function signOut() {
+    listener.current?.stop();
     await invoke("sign_out");
     setItems([]);
     setConnection("idle");
@@ -179,19 +183,70 @@ export default function App() {
     if (connection !== "idle") await invoke("send_event", { kind: "voice.set", payload: { speak: next } });
   }
 
+  // Talking over the reply: stop it here and say how much was heard.
+  const interruptPlayback = useCallback(async () => {
+    if (!player.current.speaking()) return;
+    const heard = player.current.heardIndex();
+    player.current.stop();
+    await invoke("send_event", {
+      kind: "playback.interrupted",
+      payload: { response_id: player.current.responseId, through_index: heard },
+    }).catch(() => undefined);
+  }, []);
+
+  const sendSpoken = useCallback(
+    async (pcm: Uint8Array) => {
+      const key = `spoken-${Date.now()}`;
+      add({ kind: "me", key, text: "…" });
+      try {
+        const out = await invoke<{ heard: boolean; text?: string; sentence?: string }>("send_spoken", pcm);
+        if (out.heard && out.text) {
+          update(key, () => ({ kind: "me", key, text: out.text! }));
+        } else {
+          update(key, () => ({ kind: "note", key, text: out.sentence ?? "I didn't catch that." }));
+        }
+      } catch (e) {
+        update(key, () => ({ kind: "note", key, text: String(e), error: true }));
+      }
+    },
+    [add, update],
+  );
+
+  useEffect(() => {
+    listener.current = new Listener({
+      onSpeechStart: () => void interruptPlayback(),
+      onClip: (pcm) => void sendSpoken(pcm),
+      onState: setListenState,
+      amosSpeaking: () => player.current.speaking(),
+    });
+    return () => listener.current?.stop();
+  }, [interruptPlayback, sendSpoken]);
+
+  async function toggleMic() {
+    const mic = listener.current;
+    if (!mic) return;
+    if (mic.on) {
+      mic.stop();
+      return;
+    }
+    player.current.unlock();
+    try {
+      await mic.start();
+    } catch (e) {
+      add({
+        kind: "note",
+        key: `mic-${Date.now()}`,
+        text: `The microphone is not available (${String(e)}). Allow AMOS in System Settings → Privacy & Security → Microphone.`,
+        error: true,
+      });
+    }
+  }
+
   async function sendText(text: string) {
     const trimmed = text.trim();
     if (!trimmed) return;
     player.current.unlock();
-    // Talking over the reply: stop it here and say how much was heard.
-    if (player.current.speaking()) {
-      const heard = player.current.heardIndex();
-      player.current.stop();
-      await invoke("send_event", {
-        kind: "playback.interrupted",
-        payload: { response_id: player.current.responseId, through_index: heard },
-      });
-    }
+    await interruptPlayback();
     add({ kind: "me", key: `me-${Date.now()}`, text: trimmed });
     await invoke("send_event", { kind: "message.send", payload: { text: trimmed } });
   }
@@ -398,6 +453,15 @@ export default function App() {
       </section>
 
       <footer>
+        <button
+          className={`mic ${listenState}`}
+          onClick={toggleMic}
+          disabled={!live}
+          title={listenState === "off" ? "Talk to AMOS hands-free" : "Stop listening"}
+          aria-pressed={listenState !== "off"}
+        >
+          {listenState === "off" ? "Talk" : listenState === "hearing" ? "Hearing you…" : "Listening"}
+        </button>
         <button className="quiet" onClick={attach} disabled={!live} title="Attach a file">
           Attach
         </button>
