@@ -1,0 +1,254 @@
+//! AMOS Desktop: a thin client for the hosted AMOS assistant.
+//!
+//! Everything the assistant does happens on the platform. This app signs in,
+//! holds one conversation socket, plays voice, shows what the platform sends,
+//! and signs approvals with a key that never leaves the machine.
+
+mod auth;
+mod conversation;
+
+use serde_json::{Value, json};
+use tauri::{Manager, State};
+use tauri_plugin_opener::OpenerExt;
+use tokio::sync::Mutex;
+
+/// The platform this app talks to. `AMOS_BASE_URL` overrides it for testing.
+fn base_url() -> String {
+    std::env::var("AMOS_BASE_URL")
+        .ok()
+        .map(|url| url.trim().trim_end_matches('/').to_string())
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| "https://app.amoslabs.com".to_string())
+}
+
+#[derive(Default)]
+struct AppState {
+    conversation: Mutex<Option<conversation::Conversation>>,
+}
+
+async fn bearer() -> Result<String, String> {
+    auth::access_token(&base_url()).await
+}
+
+/// Read a platform reply: JSON on success, the platform's own sentence on error.
+async fn reply(response: reqwest::Response) -> Result<Value, String> {
+    let status = response.status();
+    let body: Value = response.json().await.unwrap_or(Value::Null);
+    if status.is_success() {
+        Ok(body)
+    } else {
+        Err(body["error"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("AMOS answered {}", status.as_u16())))
+    }
+}
+
+fn unreachable_error(error: reqwest::Error) -> String {
+    format!("could not reach AMOS: {error}")
+}
+
+#[tauri::command]
+fn auth_status() -> Value {
+    json!({ "signed_in": auth::load_tokens().is_some(), "base_url": base_url() })
+}
+
+#[tauri::command]
+async fn sign_in(app: tauri::AppHandle) -> Result<(), String> {
+    let opener = app.opener();
+    auth::sign_in(&base_url(), |url| {
+        opener
+            .open_url(url, None::<&str>)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map(|_| ())
+}
+
+#[tauri::command]
+async fn sign_out(state: State<'_, AppState>) -> Result<(), String> {
+    if let Some(open) = state.conversation.lock().await.take() {
+        open.close();
+    }
+    auth::clear_tokens();
+    Ok(())
+}
+
+/// Start a conversation and open its socket. `model` is `included` or
+/// `frontier`; `speak` asks the platform to voice replies.
+#[tauri::command]
+async fn start_conversation(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    model: String,
+    speak: bool,
+) -> Result<Value, String> {
+    let created = reply(
+        reqwest::Client::new()
+            .post(format!("{}/api/v1/companion/sessions", base_url()))
+            .bearer_auth(bearer().await?)
+            .json(&json!({ "mode": "conversation", "model": model }))
+            .send()
+            .await
+            .map_err(unreachable_error)?,
+    )
+    .await?;
+    let session_id = created["session_id"]
+        .as_str()
+        .ok_or("AMOS did not start a conversation")?
+        .to_string();
+    let mut current = state.conversation.lock().await;
+    if let Some(previous) = current.take() {
+        previous.close();
+    }
+    *current = Some(conversation::open(app, base_url(), session_id, speak));
+    Ok(created)
+}
+
+#[tauri::command]
+async fn send_event(
+    state: State<'_, AppState>,
+    kind: String,
+    payload: Value,
+) -> Result<(), String> {
+    let current = state.conversation.lock().await;
+    current
+        .as_ref()
+        .ok_or("no conversation is open")?
+        .send(&kind, payload)
+}
+
+async fn session_id(state: &State<'_, AppState>) -> Result<String, String> {
+    state
+        .conversation
+        .lock()
+        .await
+        .as_ref()
+        .map(|open| open.session_id.clone())
+        .ok_or_else(|| "no conversation is open".to_string())
+}
+
+/// Attach a file from disk to the open conversation.
+#[tauri::command]
+async fn attach_file(state: State<'_, AppState>, path: String) -> Result<Value, String> {
+    let session = session_id(&state).await?;
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|e| format!("could not read the file: {e}"))?;
+    let name = std::path::Path::new(&path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file")
+        .to_string();
+    let form = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(bytes).file_name(name),
+    );
+    reply(
+        reqwest::Client::new()
+            .post(format!(
+                "{}/api/v1/companion/sessions/{session}/files",
+                base_url()
+            ))
+            .bearer_auth(bearer().await?)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(unreachable_error)?,
+    )
+    .await
+}
+
+/// Save a file the assistant made to `path`.
+#[tauri::command]
+async fn download_file(
+    state: State<'_, AppState>,
+    file_id: String,
+    path: String,
+) -> Result<(), String> {
+    let session = session_id(&state).await?;
+    let response = reqwest::Client::new()
+        .get(format!(
+            "{}/api/v1/companion/sessions/{session}/files/{file_id}",
+            base_url()
+        ))
+        .bearer_auth(bearer().await?)
+        .send()
+        .await
+        .map_err(unreachable_error)?;
+    if !response.status().is_success() {
+        return Err(reply(response).await.err().unwrap_or_default());
+    }
+    let bytes = response.bytes().await.map_err(|e| e.to_string())?;
+    tokio::fs::write(&path, &bytes)
+        .await
+        .map_err(|e| format!("could not save: {e}"))
+}
+
+/// Approve or decline a step, signed with this machine's approval key, then
+/// tell the conversation to pick up the outcome.
+#[tauri::command]
+async fn decide_approval(
+    state: State<'_, AppState>,
+    approval_id: String,
+    approve: bool,
+) -> Result<Value, String> {
+    let http = reqwest::Client::new();
+    let token = bearer().await?;
+    let decision = if approve { "approve" } else { "deny" };
+    let challenge = reply(
+        http.post(format!(
+            "{}/api/v1/approvals/{approval_id}/challenge",
+            base_url()
+        ))
+        .bearer_auth(&token)
+        .json(&json!({ "decision": decision }))
+        .send()
+        .await
+        .map_err(unreachable_error)?,
+    )
+    .await?;
+    let message = challenge["message"]
+        .as_str()
+        .ok_or("AMOS sent no challenge")?;
+    let signature = auth::approval_key()?.sign(message);
+    let result = reply(
+        http.post(format!(
+            "{}/api/v1/approvals/{approval_id}/{decision}",
+            base_url()
+        ))
+        .bearer_auth(&token)
+        .json(&json!({ "challenge_id": challenge["challenge_id"], "signature": signature }))
+        .send()
+        .await
+        .map_err(unreachable_error)?,
+    )
+    .await?;
+    if let Some(open) = state.conversation.lock().await.as_ref() {
+        let _ = open.send("approval.settled", json!({ "approval_id": approval_id }));
+    }
+    Ok(result)
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            app.manage(AppState::default());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            auth_status,
+            sign_in,
+            sign_out,
+            start_conversation,
+            send_event,
+            attach_file,
+            download_file,
+            decide_approval
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running AMOS Desktop");
+}

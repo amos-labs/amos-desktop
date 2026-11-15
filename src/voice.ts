@@ -1,0 +1,92 @@
+// Live speech from AMOS: 24 kHz 16-bit mono frames, played back to back as
+// they arrive. The same rules as the meeting app: a frame from an older reply
+// (lower generation) is dropped; a newer generation stops what is playing.
+
+export type AudioFrame = {
+  response_id: string;
+  generation: number;
+  index: number;
+  sample_rate?: number;
+  pcm: string;
+};
+
+type Playing = { source: AudioBufferSourceNode; index: number; start: number };
+
+export class VoicePlayer {
+  private context: AudioContext | null = null;
+  private playhead = 0;
+  private playing: Playing[] = [];
+  private generation = 0;
+  responseId: string | null = null;
+
+  private ctx(): AudioContext {
+    if (!this.context) this.context = new AudioContext();
+    return this.context;
+  }
+
+  /** Call from a click or key press so the browser allows sound. */
+  unlock(): void {
+    void this.ctx().resume();
+  }
+
+  play(frame: AudioFrame): void {
+    if (frame.generation < this.generation) return;
+    if (frame.generation > this.generation) {
+      this.stop();
+      this.generation = frame.generation;
+    }
+    this.responseId = frame.response_id;
+    const raw = atob(frame.pcm);
+    const samples = new Float32Array(raw.length / 2);
+    for (let i = 0; i < samples.length; i++) {
+      let value = raw.charCodeAt(2 * i) | (raw.charCodeAt(2 * i + 1) << 8);
+      if (value >= 32768) value -= 65536;
+      samples[i] = value / 32768;
+    }
+    const context = this.ctx();
+    const buffer = context.createBuffer(1, samples.length, frame.sample_rate ?? 24000);
+    buffer.copyToChannel(samples, 0);
+    const source = context.createBufferSource();
+    source.buffer = buffer;
+    source.connect(context.destination);
+    const start = Math.max(this.playhead, context.currentTime + 0.05);
+    source.start(start);
+    this.playhead = start + buffer.duration;
+    this.playing.push({ source, index: frame.index, start });
+    source.onended = () => {
+      this.playing = this.playing.filter((item) => item.source !== source);
+    };
+  }
+
+  /** Whether speech is still coming out of the speakers. */
+  speaking(): boolean {
+    return !!this.context && this.playhead > this.context.currentTime;
+  }
+
+  /** The last frame actually heard, for an interruption report. */
+  heardIndex(): number {
+    const now = this.context?.currentTime ?? 0;
+    let heard = -1;
+    for (const item of this.playing) if (item.start <= now) heard = Math.max(heard, item.index);
+    return Math.max(heard, 0);
+  }
+
+  /** Stop at once, dropping anything queued. */
+  stop(): void {
+    for (const item of this.playing) {
+      try {
+        item.source.stop();
+      } catch {
+        /* already finished */
+      }
+    }
+    this.playing = [];
+    this.playhead = 0;
+  }
+
+  /** The server stopped the reply: drop it and anything older. */
+  interrupted(generation: number): void {
+    this.stop();
+    this.generation = Math.max(this.generation, generation);
+  }
+}

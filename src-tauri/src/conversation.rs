@@ -1,0 +1,171 @@
+//! One conversation with AMOS: the Companion session socket.
+//!
+//! The socket runs here, not in the web view, because a browser socket cannot
+//! carry the sign-in header. Every event the platform sends is handed to the
+//! interface as an `amos-event`; the interface sends events back through
+//! `send`. A dropped socket reconnects and resumes after the last event seen,
+//! so nothing stored is missed (live audio is not replayed).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tauri::{AppHandle, Emitter};
+use tokio::sync::{Mutex, mpsc};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+pub struct Conversation {
+    pub session_id: String,
+    outbox: mpsc::UnboundedSender<String>,
+    stop: tokio::sync::watch::Sender<bool>,
+}
+
+impl Conversation {
+    pub fn send(&self, kind: &str, payload: Value) -> Result<(), String> {
+        let event = json!({ "schema_version": 1, "type": kind, "payload": payload });
+        self.outbox
+            .send(event.to_string())
+            .map_err(|_| "the conversation is closed".to_string())
+    }
+
+    pub fn close(&self) {
+        let _ = self.send("session.end", json!({}));
+        let _ = self.stop.send(true);
+    }
+}
+
+fn socket_url(base: &str, session_id: &str) -> String {
+    let ws = base
+        .replacen("https://", "wss://", 1)
+        .replacen("http://", "ws://", 1);
+    format!("{ws}/api/v1/companion/sessions/{session_id}/events")
+}
+
+/// Open the socket for a session and keep it open until closed.
+pub fn open(app: AppHandle, base: String, session_id: String, speak: bool) -> Conversation {
+    let (outbox, inbox) = mpsc::unbounded_channel::<String>();
+    let (stop, mut stopped) = tokio::sync::watch::channel(false);
+    let inbox = Arc::new(Mutex::new(inbox));
+    let last_seq = Arc::new(AtomicI64::new(0));
+    let speak = Arc::new(std::sync::atomic::AtomicBool::new(speak));
+    let id = session_id.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut attempt = 0u32;
+        loop {
+            if *stopped.borrow() {
+                break;
+            }
+            let token = match crate::auth::access_token(&base).await {
+                Ok(token) => token,
+                Err(error) => {
+                    let _ = app.emit(
+                        "amos-connection",
+                        json!({ "state": "signed_out", "error": error }),
+                    );
+                    break;
+                }
+            };
+            let mut request = match socket_url(&base, &id).into_client_request() {
+                Ok(request) => request,
+                Err(_) => break,
+            };
+            if let Ok(value) = format!("Bearer {token}").parse() {
+                request.headers_mut().insert("authorization", value);
+            }
+            match tokio_tungstenite::connect_async(request).await {
+                Ok((socket, _)) => {
+                    attempt = 0;
+                    let _ = app.emit("amos-connection", json!({ "state": "open" }));
+                    let (mut sink, mut source) = socket.split();
+                    let start = json!({
+                        "schema_version": 1,
+                        "type": if last_seq.load(Ordering::SeqCst) == 0 { "session.start" } else { "session.resume" },
+                        "payload": { "last_server_seq": last_seq.load(Ordering::SeqCst), "speak": speak.load(Ordering::SeqCst) },
+                    });
+                    if sink.send(Message::Text(start.to_string())).await.is_err() {
+                        continue;
+                    }
+                    let mut ping = tokio::time::interval(Duration::from_secs(20));
+                    loop {
+                        let mut guard = inbox.lock().await;
+                        tokio::select! {
+                            _ = stopped.changed() => {
+                                drop(guard);
+                                let _ = sink.close().await;
+                                break;
+                            }
+                            outgoing = guard.recv() => {
+                                drop(guard);
+                                let Some(text) = outgoing else { break };
+                                if let Ok(event) = serde_json::from_str::<Value>(&text)
+                                    && event["type"] == "voice.set"
+                                        && let Some(on) = event["payload"]["speak"].as_bool() {
+                                            speak.store(on, Ordering::SeqCst);
+                                        }
+                                if sink.send(Message::Text(text)).await.is_err() { break; }
+                            }
+                            incoming = source.next() => {
+                                drop(guard);
+                                match incoming {
+                                    Some(Ok(Message::Text(text))) => {
+                                        if let Ok(event) = serde_json::from_str::<Value>(&text) {
+                                            if let Some(seq) = event["seq"].as_i64() {
+                                                last_seq.fetch_max(seq, Ordering::SeqCst);
+                                            }
+                                            let _ = app.emit("amos-event", event);
+                                        }
+                                    }
+                                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                                    _ => {}
+                                }
+                            }
+                            _ = ping.tick() => {
+                                drop(guard);
+                                let ping = json!({ "schema_version": 1, "type": "session.ping", "payload": {} });
+                                if sink.send(Message::Text(ping.to_string())).await.is_err() { break; }
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    let _ = app.emit(
+                        "amos-connection",
+                        json!({ "state": "retrying", "error": error.to_string() }),
+                    );
+                }
+            }
+            if *stopped.borrow() {
+                break;
+            }
+            let _ = app.emit("amos-connection", json!({ "state": "reconnecting" }));
+            attempt = (attempt + 1).min(6);
+            tokio::time::sleep(Duration::from_millis(500 * 2u64.pow(attempt))).await;
+        }
+        let _ = app.emit("amos-connection", json!({ "state": "closed" }));
+    });
+    Conversation {
+        session_id,
+        outbox,
+        stop,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_socket_address_follows_the_platform_address() {
+        assert_eq!(
+            socket_url("https://app.amoslabs.com", "abc"),
+            "wss://app.amoslabs.com/api/v1/companion/sessions/abc/events"
+        );
+        assert_eq!(
+            socket_url("http://localhost:3000", "abc"),
+            "ws://localhost:3000/api/v1/companion/sessions/abc/events"
+        );
+    }
+}
