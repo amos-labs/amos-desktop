@@ -291,6 +291,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            auth::configure_service(&app.config().identifier).map_err(std::io::Error::other)?;
             app.manage(AppState::default());
             Ok(())
         })

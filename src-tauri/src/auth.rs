@@ -7,6 +7,7 @@
 //! that screen. The private half never leaves this machine; it signs approval
 //! challenges. Tokens and the key live in the OS keychain.
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use base64::Engine;
@@ -19,7 +20,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
-const SERVICE: &str = "com.amoslabs.desktop";
+static SERVICE: OnceLock<String> = OnceLock::new();
 const CALLBACK_PATH: &str = "/oauth/callback";
 const SIGN_IN_WAIT: Duration = Duration::from_secs(600);
 
@@ -46,7 +47,26 @@ fn now() -> i64 {
 }
 
 fn entry(account: &str) -> Result<keyring::Entry, String> {
-    keyring::Entry::new(SERVICE, account).map_err(|e| format!("keychain: {e}"))
+    let service = SERVICE
+        .get()
+        .ok_or("credential namespace is not configured")?;
+    keyring::Entry::new(service, account).map_err(|e| format!("keychain: {e}"))
+}
+
+/// Select the compiled app's namespace without reading or changing any credential.
+/// Production retains com.amoslabs.desktop; separately identified previews do not
+/// access that app's tokens or approval key.
+pub fn configure_service(identifier: &str) -> Result<(), &'static str> {
+    configure_namespace(&SERVICE, identifier)
+}
+
+fn configure_namespace(service: &OnceLock<String>, identifier: &str) -> Result<(), &'static str> {
+    if identifier.is_empty() {
+        return Err("credential namespace must not be empty");
+    }
+    service
+        .set(identifier.to_string())
+        .map_err(|_| "credential namespace is already configured")
 }
 
 pub fn load_tokens() -> Option<Tokens> {
@@ -313,6 +333,18 @@ pub async fn access_token(base: &str) -> Result<String, String> {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signature, Verifier};
+
+    #[test]
+    fn production_and_preview_keep_separate_credential_namespaces() {
+        let production = OnceLock::new();
+        let preview = OnceLock::new();
+        configure_namespace(&production, "com.amoslabs.desktop").unwrap();
+        configure_namespace(&preview, "com.amoslabs.desktop.codingpreview").unwrap();
+        assert_eq!(production.get().unwrap(), "com.amoslabs.desktop");
+        assert_eq!(preview.get().unwrap(), "com.amoslabs.desktop.codingpreview");
+        assert!(configure_namespace(&preview, "com.amoslabs.desktop").is_err());
+        assert_eq!(preview.get().unwrap(), "com.amoslabs.desktop.codingpreview");
+    }
 
     #[test]
     fn an_approval_signature_verifies_against_the_public_key_sent_at_sign_in() {

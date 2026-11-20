@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { Markdown } from "./Markdown";
 import { Coding } from "./Coding";
+import { hostedRestore } from "./hosted";
 import { VoicePlayer, type AudioFrame } from "./voice";
 import { Listener, type ListenState } from "./listen";
 import "./App.css";
@@ -33,10 +34,12 @@ function bytesLabel(bytes: number): string {
 }
 
 export default function App() {
-  const [view, setView] = useState<"conversation" | "coding">("conversation");
+  // Never restore hosted access from a remembered view or during app startup.
+  const [view, setView] = useState<"launch" | "conversation" | "coding">("launch");
   const viewRef = useRef(view);
   viewRef.current = view;
   const [signedIn, setSignedIn] = useState<boolean | null>(null);
+  const restoreHosted = useRef(hostedRestore(() => invoke<{ signed_in: boolean }>("auth_status")));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [model, setModel] = useState<"included" | "frontier">("included");
@@ -60,11 +63,6 @@ export default function App() {
       setItems((all) => all.map((item) => (item.key === key ? change(item) : item))),
     [],
   );
-
-  useEffect(() => {
-    invoke<{ signed_in: boolean }>("auth_status").then((status) => setSignedIn(status.signed_in))
-      .catch(() => setSignedIn(false));
-  }, []);
 
   useEffect(() => {
     bottom.current?.scrollIntoView({ behavior: "smooth" });
@@ -160,6 +158,21 @@ export default function App() {
     }
   }
 
+  async function openConversation() {
+    setView("conversation");
+    if (signedIn !== null) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const status = await restoreHosted.current();
+      setSignedIn(status.signed_in);
+    } catch (failure) {
+      setError(String(failure));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function signOut() {
     listener.current?.stop();
     await invoke("sign_out");
@@ -183,7 +196,7 @@ export default function App() {
     }
   }
 
-  // Signed in means talking: open a conversation straight away.
+  // Restore and conversation creation follow an explicit hosted choice this launch.
   useEffect(() => {
     if (view === "conversation" && signedIn && !autoStarted.current) {
       autoStarted.current = true;
@@ -345,9 +358,29 @@ export default function App() {
     setView("coding");
   }
 
-  if (view === "coding") return <Coding onBack={() => setView("conversation")} />;
+  if (view === "coding") return <Coding onBack={() => setView("launch")} />;
 
-  if (signedIn === null) return <main className="center"><div>Loading… <button onClick={openCoding}>Coding</button></div></main>;
+  if (view === "launch") return (
+    <main className="center">
+      <div className="welcome">
+        <h1>AMOS</h1>
+        <p>Work on a repository or open your hosted assistant.</p>
+        <div className="launch-actions">
+          <button className="primary" onClick={openCoding}>Coding</button>
+          <button onClick={() => void openConversation()}>Hosted conversation</button>
+        </div>
+        <p className="fine">Coding with Home Qwen needs no AMOS cloud sign-in. Hosted conversation uses your saved AMOS session or asks you to sign in.</p>
+      </div>
+    </main>
+  );
+
+  if (signedIn === null) return <main className="center"><div className="welcome">
+    <p>{busy ? "Opening hosted conversation…" : "Hosted conversation could not be opened."}</p>
+    {error && <p className="error">{error}</p>}
+    {!busy && <button onClick={() => void openConversation()}>Try again</button>}
+    <button onClick={() => setView("launch")}>Home</button>
+    <button onClick={openCoding}>Coding</button>
+  </div></main>;
 
   if (!signedIn) {
     return (
@@ -359,6 +392,7 @@ export default function App() {
             {busy ? "Finish signing in in your browser…" : "Sign in"}
           </button>
           <button onClick={openCoding}>Coding · no cloud sign-in needed</button>
+          <button onClick={() => setView("launch")}>Home</button>
           {error && <p className="error">{error}</p>}
           <p className="fine">
             Signing in also sets up this computer to approve steps for you. The approval key stays on this

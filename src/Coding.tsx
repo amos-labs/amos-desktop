@@ -54,7 +54,7 @@ export function Coding({ onBack }: { onBack: () => void }) {
   }
 
   return <main className="app">
-    <header><strong>AMOS · Coding</strong><button onClick={onBack}>Conversation</button></header>
+    <header><strong>AMOS · Coding</strong><button onClick={onBack}>Home</button></header>
     <section className="coding-page">
       <div className="card coding-form">
         <h1>Work on a repository</h1>
