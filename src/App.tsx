@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { Markdown } from "./Markdown";
+import { Coding } from "./Coding";
 import { VoicePlayer, type AudioFrame } from "./voice";
 import { Listener, type ListenState } from "./listen";
 import "./App.css";
@@ -32,6 +33,9 @@ function bytesLabel(bytes: number): string {
 }
 
 export default function App() {
+  const [view, setView] = useState<"conversation" | "coding">("conversation");
+  const viewRef = useRef(view);
+  viewRef.current = view;
   const [signedIn, setSignedIn] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -58,7 +62,8 @@ export default function App() {
   );
 
   useEffect(() => {
-    invoke<{ signed_in: boolean }>("auth_status").then((status) => setSignedIn(status.signed_in));
+    invoke<{ signed_in: boolean }>("auth_status").then((status) => setSignedIn(status.signed_in))
+      .catch(() => setSignedIn(false));
   }, []);
 
   useEffect(() => {
@@ -85,7 +90,7 @@ export default function App() {
           update(p.response_id, (item) => (item.kind === "reply" ? { ...item, status: p.status } : item));
           break;
         case "response.audio":
-          if (speakRef.current) player.current.play(p as AudioFrame);
+          if (speakRef.current && viewRef.current === "conversation") player.current.play(p as AudioFrame);
           break;
         case "response.interrupted":
           player.current.interrupted(p.generation ?? 0);
@@ -180,13 +185,13 @@ export default function App() {
 
   // Signed in means talking: open a conversation straight away.
   useEffect(() => {
-    if (signedIn && !autoStarted.current) {
+    if (view === "conversation" && signedIn && !autoStarted.current) {
       autoStarted.current = true;
       void startConversation();
     }
     if (!signedIn) autoStarted.current = false;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [signedIn]);
+  }, [signedIn, view]);
 
   async function chooseModel(next: "included" | "frontier") {
     setModel(next);
@@ -334,17 +339,26 @@ export default function App() {
     await sendText(option);
   }
 
-  if (signedIn === null) return <main className="center">Loading…</main>;
+  function openCoding() {
+    listener.current?.stop();
+    player.current.stop();
+    setView("coding");
+  }
+
+  if (view === "coding") return <Coding onBack={() => setView("conversation")} />;
+
+  if (signedIn === null) return <main className="center"><div>Loading… <button onClick={openCoding}>Coding</button></div></main>;
 
   if (!signedIn) {
     return (
       <main className="center">
         <div className="welcome">
           <h1>AMOS</h1>
-          <p>Your right hand for running the company. Sign in to start.</p>
+          <p>Your right hand for running the company. Sign in to talk, or start a local coding job.</p>
           <button className="primary" disabled={busy} onClick={signIn}>
             {busy ? "Finish signing in in your browser…" : "Sign in"}
           </button>
+          <button onClick={openCoding}>Coding · no cloud sign-in needed</button>
           {error && <p className="error">{error}</p>}
           <p className="fine">
             Signing in also sets up this computer to approve steps for you. The approval key stays on this
@@ -362,6 +376,7 @@ export default function App() {
       <header>
         <strong>AMOS</strong>
         <div className="controls">
+          <button onClick={openCoding}>Coding</button>
           <label className="switch">
             <input type="checkbox" checked={speak} onChange={toggleSpeak} /> Speak replies
           </label>
