@@ -117,4 +117,6 @@ button.mic { position: relative; overflow: hidden; }
 .coding-form > .primary { align-self: flex-start; }
 .repo-path { overflow-wrap: anywhere; align-self: center; font-size: 13px; }
 .coding-summary { white-space: pre-wrap; overflow-wrap: anywhere; }
+.phone-review { display: grid; gap: 8px; border-block: 1px solid var(--line); padding-block: 14px; }
+.phone-review button, .coding-form > button { justify-self: start; align-self: flex-start; }
 .coding-patch { margin: 0; padding: 14px; overflow: auto; background: var(--bg); font-size: 12px; max-height: 560px; tab-size: 4; }
