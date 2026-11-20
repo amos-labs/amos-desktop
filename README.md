@@ -25,6 +25,7 @@ npm run tauri build          # AMOS.app / .dmg on a Mac, .msi / setup.exe on Win
 - **Conversation:** `POST /api/v1/companion/sessions` with `mode: conversation`,
   then the session socket. The socket runs in Rust so it can carry the sign-in
   header; it reconnects and resumes from the last event seen.
+- **Microphone:** Hands-free listening detects speech locally, resamples clips to 24 kHz mono PCM and posts them to the hosted companion session. Speaking during playback interrupts the response.
 - **Speech:** `response.audio` frames (24 kHz PCM) play as they arrive. Typing
   while AMOS is speaking stops playback and sends `playback.interrupted` with the
   last frame heard; **Stop** sends `response.cancel`.
@@ -35,5 +36,4 @@ npm run tauri build          # AMOS.app / .dmg on a Mac, .msi / setup.exe on Win
 - **Pages:** `display.present` with `render: sandboxed_frame` goes in an iframe
   with every sandbox permission off.
 
-Not in this app (yet): microphone input, coding and shell tools, sync with the
-iPhone app.
+The current client requires the AMOS companion API for sign-in, speech and conversation. A standalone OpenAI-compatible model endpoint does not implement that API. Coding tools, shell execution and iPhone conversation sync are outside this build.
