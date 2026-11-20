@@ -1,10 +1,12 @@
 //! AMOS Desktop: a thin client for the hosted AMOS assistant.
 //!
-//! Everything the assistant does happens on the platform. This app signs in,
+//! Conversations happen on the platform. Coding jobs use the installed local
+//! harness through a bounded native bridge. This app signs in,
 //! holds one conversation socket, plays voice, shows what the platform sends,
 //! and signs approvals with a key that never leaves the machine.
 
 mod auth;
+mod coding;
 mod conversation;
 
 use serde_json::{Value, json};
@@ -289,6 +291,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            auth::configure_service(&app.config().identifier).map_err(std::io::Error::other)?;
             app.manage(AppState::default());
             Ok(())
         })
@@ -302,7 +305,9 @@ pub fn run() {
             send_spoken,
             log_line,
             download_file,
-            decide_approval
+            decide_approval,
+            coding::coding_start,
+            coding::coding_show
         ])
         .run(tauri::generate_context!())
         .expect("error while running AMOS Desktop");

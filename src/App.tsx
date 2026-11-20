@@ -3,6 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { Markdown } from "./Markdown";
+import { Coding } from "./Coding";
+import { hostedRestore } from "./hosted";
 import { VoicePlayer, type AudioFrame } from "./voice";
 import { Listener, type ListenState } from "./listen";
 import "./App.css";
@@ -32,7 +34,12 @@ function bytesLabel(bytes: number): string {
 }
 
 export default function App() {
+  // Never restore hosted access from a remembered view or during app startup.
+  const [view, setView] = useState<"launch" | "conversation" | "coding">("launch");
+  const viewRef = useRef(view);
+  viewRef.current = view;
   const [signedIn, setSignedIn] = useState<boolean | null>(null);
+  const restoreHosted = useRef(hostedRestore(() => invoke<{ signed_in: boolean }>("auth_status")));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [model, setModel] = useState<"included" | "frontier">("included");
@@ -58,10 +65,6 @@ export default function App() {
   );
 
   useEffect(() => {
-    invoke<{ signed_in: boolean }>("auth_status").then((status) => setSignedIn(status.signed_in));
-  }, []);
-
-  useEffect(() => {
     bottom.current?.scrollIntoView({ behavior: "smooth" });
   }, [items]);
 
@@ -85,7 +88,7 @@ export default function App() {
           update(p.response_id, (item) => (item.kind === "reply" ? { ...item, status: p.status } : item));
           break;
         case "response.audio":
-          if (speakRef.current) player.current.play(p as AudioFrame);
+          if (speakRef.current && viewRef.current === "conversation") player.current.play(p as AudioFrame);
           break;
         case "response.interrupted":
           player.current.interrupted(p.generation ?? 0);
@@ -155,6 +158,21 @@ export default function App() {
     }
   }
 
+  async function openConversation() {
+    setView("conversation");
+    if (signedIn !== null) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const status = await restoreHosted.current();
+      setSignedIn(status.signed_in);
+    } catch (failure) {
+      setError(String(failure));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function signOut() {
     listener.current?.stop();
     await invoke("sign_out");
@@ -178,15 +196,15 @@ export default function App() {
     }
   }
 
-  // Signed in means talking: open a conversation straight away.
+  // Restore and conversation creation follow an explicit hosted choice this launch.
   useEffect(() => {
-    if (signedIn && !autoStarted.current) {
+    if (view === "conversation" && signedIn && !autoStarted.current) {
       autoStarted.current = true;
       void startConversation();
     }
     if (!signedIn) autoStarted.current = false;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [signedIn]);
+  }, [signedIn, view]);
 
   async function chooseModel(next: "included" | "frontier") {
     setModel(next);
@@ -334,17 +352,47 @@ export default function App() {
     await sendText(option);
   }
 
-  if (signedIn === null) return <main className="center">Loading…</main>;
+  function openCoding() {
+    listener.current?.stop();
+    player.current.stop();
+    setView("coding");
+  }
+
+  if (view === "coding") return <Coding onBack={() => setView("launch")} />;
+
+  if (view === "launch") return (
+    <main className="center">
+      <div className="welcome">
+        <h1>AMOS</h1>
+        <p>Work on a repository or open your hosted assistant.</p>
+        <div className="launch-actions">
+          <button className="primary" onClick={openCoding}>Coding</button>
+          <button onClick={() => void openConversation()}>Hosted conversation</button>
+        </div>
+        <p className="fine">Coding with Home Qwen needs no AMOS cloud sign-in. Hosted conversation uses your saved AMOS session or asks you to sign in.</p>
+      </div>
+    </main>
+  );
+
+  if (signedIn === null) return <main className="center"><div className="welcome">
+    <p>{busy ? "Opening hosted conversation…" : "Hosted conversation could not be opened."}</p>
+    {error && <p className="error">{error}</p>}
+    {!busy && <button onClick={() => void openConversation()}>Try again</button>}
+    <button onClick={() => setView("launch")}>Home</button>
+    <button onClick={openCoding}>Coding</button>
+  </div></main>;
 
   if (!signedIn) {
     return (
       <main className="center">
         <div className="welcome">
           <h1>AMOS</h1>
-          <p>Your right hand for running the company. Sign in to start.</p>
+          <p>Your right hand for running the company. Sign in to talk, or start a local coding job.</p>
           <button className="primary" disabled={busy} onClick={signIn}>
             {busy ? "Finish signing in in your browser…" : "Sign in"}
           </button>
+          <button onClick={openCoding}>Coding · no cloud sign-in needed</button>
+          <button onClick={() => setView("launch")}>Home</button>
           {error && <p className="error">{error}</p>}
           <p className="fine">
             Signing in also sets up this computer to approve steps for you. The approval key stays on this
@@ -362,6 +410,7 @@ export default function App() {
       <header>
         <strong>AMOS</strong>
         <div className="controls">
+          <button onClick={openCoding}>Coding</button>
           <label className="switch">
             <input type="checkbox" checked={speak} onChange={toggleSpeak} /> Speak replies
           </label>

@@ -1,9 +1,10 @@
 # AMOS Desktop
 
-The Mac and Windows app for the hosted AMOS assistant. It is a thin client:
-the assistant, its tools, approvals and spending all run on the platform. This
-app signs in, holds one conversation, plays speech, shows documents, pages and
-files, and signs approvals with a key that never leaves the computer.
+The Mac and Windows app for the hosted AMOS assistant, with a local coding
+entry on Mac. Conversations, company approvals and spending run on the
+platform. The app also starts and reviews jobs through the separately installed
+AMOS coding harness; Home Qwen jobs do not require a hosted conversation or
+cloud sign-in.
 
 Built with Tauri 2 (Rust core in `src-tauri/`, React interface in `src/`).
 
@@ -36,4 +37,26 @@ npm run tauri build          # AMOS.app / .dmg on a Mac, .msi / setup.exe on Win
 - **Pages:** `display.present` with `render: sandboxed_frame` goes in an iframe
   with every sandbox permission off.
 
-The current client requires the AMOS companion API for sign-in, speech and conversation. A standalone OpenAI-compatible model endpoint does not implement that API. Coding tools, shell execution and iPhone conversation sync are outside this build.
+The current client requires the AMOS companion API for sign-in, speech and conversation. A standalone OpenAI-compatible model endpoint does not implement that API. iPhone conversation sync is outside this build.
+
+## Local coding on Mac
+
+Open **Coding** on the sign-in screen or conversation toolbar. Choose a Git
+repository, enter a task and select Home Qwen or hosted AMOS Intelligence. The
+harness runs the job in an isolated worktree. An optional check command requires
+explicit approval; without approved checks the job is only partially verified.
+Refresh the local review to see status, summary, checks and the plain-text patch.
+
+Install the reviewed `amos-home-agent` launcher at
+`~/.local/bin/amos-coding-agent`. This deliberately does not use `agent` on PATH,
+which may name an unrelated program. The native bridge only supports `coding
+start` and `coding show`, uses separate arguments without a shell, and bounds
+response size and time. Windows launcher integration is not included yet.
+
+Link phone review once with `~/.local/bin/amos-coding-agent coding sync --connect`.
+The harness can sync job titles, status, summary and check results to the linked
+account/company. Sharing the patch and reviewer report is a separate opt-in; run
+logs are not shared. Earlier unbound jobs require an explicit
+`coding sync --adopt JOB_ID`. Local coding remains available when sync is offline.
+
+Checks: `npm test`, `npm run build`, and `cargo test --manifest-path src-tauri/Cargo.toml`.
