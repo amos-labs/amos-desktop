@@ -56,7 +56,7 @@ fn harness_path() -> Result<PathBuf, String> {
     Ok(executable)
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     id.len() == 12
         && id
             .bytes()
@@ -119,7 +119,14 @@ async fn bounded_output(reader: impl AsyncRead + Unpin, limit: u64) -> Result<Ve
     Ok(bytes)
 }
 
-async fn run(args: Vec<String>, seconds: u64) -> Result<Vec<u8>, String> {
+pub(crate) struct HarnessOutput {
+    pub(crate) success: bool,
+    pub(crate) stdout: Vec<u8>,
+}
+
+/// Capture a bounded result without exposing raw output to the webview. Some
+/// sync commands finish their local action before an unrelated upload fails.
+pub(crate) async fn run_captured(args: Vec<String>, seconds: u64) -> Result<HarnessOutput, String> {
     let executable = harness_path()?;
     let mut child = Command::new(executable)
         .args(args)
@@ -156,11 +163,19 @@ async fn run(args: Vec<String>, seconds: u64) -> Result<Vec<u8>, String> {
     .map_err(
         |_| "The coding harness took too long to respond. Check local jobs before starting again.",
     )??;
-    if !result.0.success() {
+    Ok(HarnessOutput {
+        success: result.0.success(),
+        stdout: result.1,
+    })
+}
+
+async fn run(args: Vec<String>, seconds: u64) -> Result<Vec<u8>, String> {
+    let result = run_captured(args, seconds).await?;
+    if !result.success {
         // Raw subprocess errors can contain provider secrets or source text.
         return Err("The coding harness could not complete this request. Check its local setup and repository status.".into());
     }
-    Ok(result.1)
+    Ok(result.stdout)
 }
 
 #[tauri::command]
