@@ -118,3 +118,11 @@ button.mic { position: relative; overflow: hidden; }
 .repo-path { overflow-wrap: anywhere; align-self: center; font-size: 13px; }
 .coding-summary { white-space: pre-wrap; overflow-wrap: anywhere; }
 .coding-patch { margin: 0; padding: 14px; overflow: auto; background: var(--bg); font-size: 12px; max-height: 560px; tab-size: 4; }
+
+.inbox-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.worker-question, .worker-history { display: grid; gap: 8px; padding-top: 12px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.worker-task { color: var(--muted); white-space: pre-wrap; }
+.worker-question label { font-weight: 600; white-space: pre-wrap; }
+.worker-question textarea { min-height: 4em; width: 100%; }
+.worker-question button { justify-self: start; }
+.worker-history { margin-top: 12px; }

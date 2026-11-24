@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 
+import { WorkerInbox } from "./WorkerInbox";
+
 type Review = {
   id: string; title: string; provider: string; status: string; summary: string;
   checks: { command: string; status: string }[]; patch: string | null;
@@ -56,6 +58,7 @@ export function Coding({ onBack }: { onBack: () => void }) {
   return <main className="app">
     <header><strong>AMOS · Coding</strong><button onClick={onBack}>Home</button></header>
     <section className="coding-page">
+      <WorkerInbox />
       <div className="card coding-form">
         <h1>Work on a repository</h1>
         <p>Start a job on this computer. Home Qwen does not require an AMOS cloud sign-in.</p>

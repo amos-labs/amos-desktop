@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 const OUTPUT_LIMIT: u64 = 8 * 1024 * 1024;
@@ -40,6 +40,33 @@ pub struct JobReview {
     checks: Vec<JobCheck>,
     patch: Option<String>,
     review_state: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct WorkerQuestion {
+    owner: String,
+    job: String,
+    question: String,
+    text: String,
+    task: String,
+    agent: String,
+    assignment: Option<String>,
+    #[serde(default)]
+    shared: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct WorkerAnswer {
+    #[serde(flatten)]
+    question: WorkerQuestion,
+    answer: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct WorkerInbox {
+    questions: Vec<WorkerQuestion>,
+    #[serde(default)]
+    answers: Vec<WorkerAnswer>,
 }
 
 fn harness_path() -> Result<PathBuf, String> {
@@ -119,12 +146,20 @@ async fn bounded_output(reader: impl AsyncRead + Unpin, limit: u64) -> Result<Ve
     Ok(bytes)
 }
 
-async fn run(args: Vec<String>, seconds: u64) -> Result<Vec<u8>, String> {
-    let executable = harness_path()?;
+async fn run_at(
+    executable: &Path,
+    args: Vec<String>,
+    input: Option<String>,
+    seconds: u64,
+) -> Result<Vec<u8>, String> {
     let mut child = Command::new(executable)
         .args(args)
         .current_dir(std::env::temp_dir())
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -140,6 +175,7 @@ async fn run(args: Vec<String>, seconds: u64) -> Result<Vec<u8>, String> {
         .stderr
         .take()
         .ok_or("The coding harness did not open its error stream")?;
+    let stdin = child.stdin.take();
     let result = tokio::time::timeout(Duration::from_secs(seconds), async {
         tokio::try_join!(
             async {
@@ -150,6 +186,14 @@ async fn run(args: Vec<String>, seconds: u64) -> Result<Vec<u8>, String> {
             },
             bounded_output(stdout, OUTPUT_LIMIT),
             bounded_output(stderr, 64 * 1024),
+            async move {
+                if let (Some(mut pipe), Some(answer)) = (stdin, input) {
+                    pipe.write_all(answer.as_bytes()).await.map_err(|_| {
+                        "Could not send the answer to the coding harness".to_string()
+                    })?;
+                }
+                Ok(())
+            },
         )
     })
     .await
@@ -163,9 +207,75 @@ async fn run(args: Vec<String>, seconds: u64) -> Result<Vec<u8>, String> {
     Ok(result.1)
 }
 
+async fn run(args: Vec<String>, input: Option<String>, seconds: u64) -> Result<Vec<u8>, String> {
+    run_at(&harness_path()?, args, input, seconds).await
+}
+
+fn answer_args(
+    owner: &str,
+    job: &str,
+    question: &str,
+    answer: &str,
+) -> Result<Vec<String>, String> {
+    if owner.is_empty()
+        || owner.len() > 64
+        || !owner.as_bytes()[0].is_ascii_alphanumeric()
+        || !owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        || !valid_id(job)
+        || !question.strip_prefix('q').is_some_and(|n| {
+            !n.is_empty()
+                && n.len() <= 12
+                && !n.starts_with('0')
+                && n.bytes().all(|b| b.is_ascii_digit())
+        })
+    {
+        return Err("Refresh the worker inbox and choose a current question.".into());
+    }
+    if answer.trim().is_empty() || answer.chars().count() > 4_000 || answer.contains('\0') {
+        return Err("Enter an answer of 1–4,000 characters.".into());
+    }
+    Ok(vec![
+        "coding".into(),
+        "answer".into(),
+        "--owner".into(),
+        owner.into(),
+        "--job".into(),
+        job.into(),
+        "--question".into(),
+        question.into(),
+    ])
+}
+
+#[tauri::command]
+pub async fn coding_inbox() -> Result<WorkerInbox, String> {
+    let bytes = run(vec!["coding".into(), "inbox".into()], None, 30).await?;
+    serde_json::from_slice(&bytes)
+        .map_err(|_| "Update the installed harness to load worker questions.".into())
+}
+
+#[tauri::command]
+pub async fn coding_answer(
+    owner: String,
+    job: String,
+    question: String,
+    answer: String,
+) -> Result<StartedJob, String> {
+    let args = answer_args(&owner, &job, &question, &answer)?;
+    let bytes = run(args, Some(answer), 30).await?;
+    let receipt: StartedJob = serde_json::from_slice(&bytes).map_err(|_| {
+        "The harness returned an invalid answer receipt. Refresh the inbox.".to_string()
+    })?;
+    if receipt.id != job {
+        return Err("The answer receipt belongs to a different job. Refresh the inbox.".into());
+    }
+    Ok(receipt)
+}
+
 #[tauri::command]
 pub async fn coding_start(request: StartRequest) -> Result<StartedJob, String> {
-    let bytes = run(start_args(request)?, 60).await?;
+    let bytes = run(start_args(request)?, None, 60).await?;
     let job: StartedJob = serde_json::from_slice(&bytes)
         .map_err(|_| "The installed harness does not support the coding job protocol")?;
     if !valid_id(&job.id) {
@@ -179,7 +289,7 @@ pub async fn coding_show(id: String) -> Result<JobReview, String> {
     if !valid_id(&id) {
         return Err("Enter a valid coding job identifier".into());
     }
-    let bytes = run(vec!["coding".into(), "show".into(), id.clone()], 30).await?;
+    let bytes = run(vec!["coding".into(), "show".into(), id.clone()], None, 30).await?;
     let job: JobReview = serde_json::from_slice(&bytes)
         .map_err(|_| "The coding harness returned an invalid review")?;
     if job.id != id {
@@ -257,6 +367,40 @@ mod tests {
         .unwrap();
         assert_eq!(&args[args.len() - 2..], &["--check", check]);
         assert!(args.iter().any(|a| a == "--share-patch"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn answers_only_address_an_existing_question_shape() {
+        for (owner, job, question, answer) in [
+            ("--other", "012345abcdef", "q1", "rows"),
+            ("team", "012345abcdeg", "q1", "rows"),
+            ("team", "012345abcdef", "2", "rows"),
+            ("team", "012345abcdef", "q0", "rows"),
+            ("team", "012345abcdef", "q1", "   "),
+        ] {
+            assert!(answer_args(owner, job, question, answer).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sends_answer_through_stdin_with_only_the_address_in_argv() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("amos-inbox-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let mock = dir.join("launcher");
+        std::fs::write(&mock, "#!/bin/sh\nprintf '%s\\n' \"$@\"\ncat\n").unwrap();
+        std::fs::set_permissions(&mock, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let answer = "use rows\nkeep \"--owner\" literally";
+        let args = answer_args("team.alpha", "012345abcdef", "q12", answer).unwrap();
+        let output = run_at(&mock, args, Some(answer.into()), 5).await.unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            format!(
+                "coding\nanswer\n--owner\nteam.alpha\n--job\n012345abcdef\n--question\nq12\n{answer}"
+            )
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

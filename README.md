@@ -1,7 +1,7 @@
 # AMOS Desktop
 
-The Mac and Windows app for the hosted AMOS assistant, with a local coding
-entry on Mac. Conversations, company approvals and spending run on the
+The desktop app for the hosted AMOS assistant, with a local coding
+entry on macOS and Omarchy. Conversations, company approvals and spending run on the
 platform. The app also starts and reviews jobs through the separately installed
 AMOS coding harness; Home Qwen jobs do not require a hosted conversation or
 cloud sign-in.
@@ -39,7 +39,7 @@ npm run tauri build          # AMOS.app / .dmg on a Mac, .msi / setup.exe on Win
 
 The current client requires the AMOS companion API for sign-in, speech and conversation. A standalone OpenAI-compatible model endpoint does not implement that API. iPhone conversation sync is outside this build.
 
-## Local coding on Mac
+## Local coding on Mac and Omarchy
 
 Open **Coding** on the sign-in screen or conversation toolbar. Choose a Git
 repository, enter a task and select Home Qwen or hosted AMOS Intelligence. The
@@ -49,9 +49,16 @@ Refresh the local review to see status, summary, checks and the plain-text patch
 
 Install the reviewed `amos-home-agent` launcher at
 `~/.local/bin/amos-coding-agent`. This deliberately does not use `agent` on PATH,
-which may name an unrelated program. The native bridge only supports `coding
-start` and `coding show`, uses separate arguments without a shell, and bounds
+which may name an unrelated program. The native bridge supports local job and worker inbox commands, uses separate arguments without a shell, and bounds
 response size and time. Windows launcher integration is not included yet.
+
+**Worker questions** polls the local harness while the Coding screen is open.
+Choose a question, enter your answer, and select **Send answer** to resume the
+waiting job. A shared question labels the assignment that receives the answer.
+Closing AMOS Desktop leaves the worker and its pending question available.
+Reopen **Coding** to answer, or expand **Recent answers** for the saved history.
+
+For the desktop inbox regression, run `npm run build && node test/worker-inbox.browser.mjs` on Linux with Chromium installed. For the native round trip, build with `npm run tauri build -- --no-bundle`, then run `python test/worker_inbox_native.py` on Omarchy with the sibling coding-harness checkout, its installed launcher and private display dependencies. The test uses its own worker state and compositor. It interrupts a disposable worker, reopens the release app, submits an answer and checks the history after another relaunch.
 
 Link phone review once with `~/.local/bin/amos-coding-agent coding sync --connect`.
 The harness can sync job titles, status, summary and check results to the linked
