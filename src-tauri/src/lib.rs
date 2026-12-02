@@ -7,6 +7,7 @@
 
 mod auth;
 mod coding;
+mod coding_review;
 mod conversation;
 
 use serde_json::{Value, json};
@@ -310,7 +311,10 @@ pub fn run() {
             coding::coding_show,
             coding::coding_inbox,
             coding::coding_answer,
-            coding::coding_decide
+            coding::coding_decide,
+            coding_review::coding_review_connection,
+            coding_review::coding_review_connect,
+            coding_review::coding_review_share
         ])
         .run(tauri::generate_context!())
         .expect("error while running AMOS Desktop");
