@@ -19,6 +19,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 pub struct Conversation {
     pub session_id: String,
+    pub scope: Option<crate::continuity::Scope>,
     outbox: mpsc::UnboundedSender<String>,
     stop: tokio::sync::watch::Sender<bool>,
 }
@@ -44,14 +45,39 @@ fn socket_url(base: &str, session_id: &str) -> String {
     format!("{ws}/api/v1/companion/sessions/{session_id}/events")
 }
 
+pub(crate) fn socket_request(
+    base: &str,
+    id: &str,
+    token: &str,
+    scope: Option<&crate::continuity::Scope>,
+) -> Option<tokio_tungstenite::tungstenite::http::Request<()>> {
+    let mut req = socket_url(base, id).into_client_request().ok()?;
+    req.headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().ok()?);
+    if let Some(s) = scope {
+        req.headers_mut()
+            .insert("x-amos-tenant", s.tenant.to_string().parse().ok()?);
+        req.headers_mut()
+            .insert("x-amos-user", s.user.to_string().parse().ok()?);
+    }
+    Some(req)
+}
+
 /// Open the socket for a session and keep it open until closed.
-pub fn open(app: AppHandle, base: String, session_id: String, speak: bool) -> Conversation {
+pub fn open(
+    app: AppHandle,
+    base: String,
+    session_id: String,
+    speak: bool,
+    scope: Option<crate::continuity::Scope>,
+) -> Conversation {
     let (outbox, inbox) = mpsc::unbounded_channel::<String>();
     let (stop, mut stopped) = tokio::sync::watch::channel(false);
     let inbox = Arc::new(Mutex::new(inbox));
     let last_seq = Arc::new(AtomicI64::new(0));
     let speak = Arc::new(std::sync::atomic::AtomicBool::new(speak));
     let id = session_id.clone();
+    let pinned = scope.clone();
     tauri::async_runtime::spawn(async move {
         let mut attempt = 0u32;
         loop {
@@ -63,22 +89,21 @@ pub fn open(app: AppHandle, base: String, session_id: String, speak: bool) -> Co
                 Err(error) => {
                     let _ = app.emit(
                         "amos-connection",
-                        json!({ "state": "signed_out", "error": error }),
+                        json!({ "session_id": id, "state": "signed_out", "error": error }),
                     );
                     break;
                 }
             };
-            let mut request = match socket_url(&base, &id).into_client_request() {
-                Ok(request) => request,
-                Err(_) => break,
+            let Some(request) = socket_request(&base, &id, &token, pinned.as_ref()) else {
+                break;
             };
-            if let Ok(value) = format!("Bearer {token}").parse() {
-                request.headers_mut().insert("authorization", value);
-            }
             match tokio_tungstenite::connect_async(request).await {
                 Ok((socket, _)) => {
                     attempt = 0;
-                    let _ = app.emit("amos-connection", json!({ "state": "open" }));
+                    let _ = app.emit(
+                        "amos-connection",
+                        json!({ "session_id": id, "state": "open" }),
+                    );
                     let (mut sink, mut source) = socket.split();
                     let start = json!({
                         "schema_version": 1,
@@ -111,7 +136,8 @@ pub fn open(app: AppHandle, base: String, session_id: String, speak: bool) -> Co
                                 drop(guard);
                                 match incoming {
                                     Some(Ok(Message::Text(text))) => {
-                                        if let Ok(event) = serde_json::from_str::<Value>(&text) {
+                                        if let Ok(mut event @ Value::Object(_)) = serde_json::from_str::<Value>(&text) {
+                                            event["session_id"] = json!(id);
                                             if let Some(seq) = event["seq"].as_i64() {
                                                 last_seq.fetch_max(seq, Ordering::SeqCst);
                                             }
@@ -131,22 +157,38 @@ pub fn open(app: AppHandle, base: String, session_id: String, speak: bool) -> Co
                     }
                 }
                 Err(error) => {
+                    if let tokio_tungstenite::tungstenite::Error::Http(response) = &error
+                        && matches!(response.status().as_u16(), 401 | 403)
+                    {
+                        let _ = app.emit(
+                            "amos-connection",
+                            json!({"session_id":id,"state":"signed_out"}),
+                        );
+                        return;
+                    }
                     let _ = app.emit(
                         "amos-connection",
-                        json!({ "state": "retrying", "error": error.to_string() }),
+                        json!({ "session_id": id, "state": "retrying", "error": error.to_string() }),
                     );
                 }
             }
             if *stopped.borrow() {
                 break;
             }
-            let _ = app.emit("amos-connection", json!({ "state": "reconnecting" }));
+            let _ = app.emit(
+                "amos-connection",
+                json!({ "session_id": id, "state": "reconnecting" }),
+            );
             attempt = (attempt + 1).min(6);
             tokio::time::sleep(Duration::from_millis(500 * 2u64.pow(attempt))).await;
         }
-        let _ = app.emit("amos-connection", json!({ "state": "closed" }));
+        let _ = app.emit(
+            "amos-connection",
+            json!({ "session_id": id, "state": "closed" }),
+        );
     });
     Conversation {
+        scope,
         session_id,
         outbox,
         stop,

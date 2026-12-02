@@ -8,6 +8,7 @@
 mod auth;
 mod coding;
 mod coding_review;
+mod continuity;
 mod conversation;
 
 use serde_json::{Value, json};
@@ -37,6 +38,9 @@ async fn bearer() -> Result<String, String> {
 async fn reply(response: reqwest::Response) -> Result<Value, String> {
     let status = response.status();
     let body: Value = response.json().await.unwrap_or(Value::Null);
+    if matches!(status.as_u16(), 401 | 403) {
+        return Err(format!("Membership unavailable (HTTP {})", status.as_u16()));
+    }
     if status.is_success() {
         Ok(body)
     } else {
@@ -77,6 +81,17 @@ async fn sign_out(state: State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+async fn close_conversation(state: State<'_, AppState>, session: String) -> Result<(), String> {
+    let mut current = state.conversation.lock().await;
+    if current.as_ref().is_some_and(|c| c.session_id == session) {
+        if let Some(old) = current.take() {
+            old.close();
+        }
+    }
+    Ok(())
+}
+
 /// Start a conversation and open its socket. `model` is `included` or
 /// `frontier`; `speak` asks the platform to voice replies.
 #[tauri::command]
@@ -85,26 +100,52 @@ async fn start_conversation(
     state: State<'_, AppState>,
     model: String,
     speak: bool,
+    shared: Option<String>,
+    clear_after: Option<i64>,
+    expected_conversation: Option<String>,
 ) -> Result<Value, String> {
-    let created = reply(
-        reqwest::Client::new()
-            .post(format!("{}/api/v1/companion/sessions", base_url()))
-            .bearer_auth(bearer().await?)
-            .json(&json!({ "mode": "conversation", "model": model }))
-            .send()
-            .await
-            .map_err(unreachable_error)?,
-    )
-    .await?;
-    let session_id = created["session_id"]
-        .as_str()
-        .ok_or("AMOS did not start a conversation")?
-        .to_string();
+    let base = base_url();
+    let http = reqwest::Client::new();
+    let token = bearer().await?;
     let mut current = state.conversation.lock().await;
     if let Some(previous) = current.take() {
         previous.close();
     }
-    *current = Some(conversation::open(app, base_url(), session_id, speak));
+    let scope = if let Some(kind) = shared.as_deref() {
+        Some(
+            continuity::Scope::resolve(&http, &base, &token, kind, auth::approval_key()?.id)
+                .await?,
+        )
+    } else {
+        None
+    };
+    if let Some(expected) = expected_conversation {
+        if !scope
+            .as_ref()
+            .is_some_and(|s| s.conversation.to_string() == expected)
+        {
+            return Err("Membership unavailable (conversation changed)".into());
+        }
+    }
+    let create = http
+        .post(format!("{base}/api/v1/companion/sessions"))
+        .bearer_auth(&token);
+    let create = match &scope {
+        Some(s) => s
+            .pin(create)
+            .json(&s.session_body(&model, clear_after.unwrap_or(0).max(0))),
+        None => create.json(&json!({"mode":"conversation","model":model})),
+    };
+    let mut created = reply(create.send().await.map_err(unreachable_error)?).await?;
+    let session_id = created["session_id"]
+        .as_str()
+        .ok_or("AMOS did not start a conversation")?
+        .to_string();
+    if let Some(s) = &scope {
+        created["continuity_id"] = json!(s.conversation);
+        created["tenant_id"] = json!(s.tenant);
+    }
+    *current = Some(conversation::open(app, base, session_id, speak, scope));
     Ok(created)
 }
 
@@ -121,20 +162,100 @@ async fn send_event(
         .send(&kind, payload)
 }
 
-async fn session_id(state: &State<'_, AppState>) -> Result<String, String> {
+async fn session_request(
+    state: &State<'_, AppState>,
+) -> Result<(String, Option<continuity::Scope>), String> {
     state
         .conversation
         .lock()
         .await
         .as_ref()
-        .map(|open| open.session_id.clone())
-        .ok_or_else(|| "no conversation is open".to_string())
+        .map(|c| (c.session_id.clone(), c.scope.clone()))
+        .ok_or_else(|| "no conversation is open".into())
+}
+
+#[tauri::command]
+async fn shared_history(
+    state: State<'_, AppState>,
+    session: String,
+    after: i64,
+) -> Result<Value, String> {
+    let (current, scope) = session_request(&state).await?;
+    if session != current {
+        return Err("The conversation changed".into());
+    }
+    let s = scope.ok_or("Choose a shared conversation")?;
+    s.read(
+        &reqwest::Client::new(),
+        &base_url(),
+        &bearer().await?,
+        &format!(
+            "continuity/events?conversation_id={}&after={}",
+            s.conversation,
+            after.max(0)
+        ),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn forget_shared_message(
+    state: State<'_, AppState>,
+    session: String,
+    target: String,
+) -> Result<(), String> {
+    let (current, scope) = session_request(&state).await?;
+    if session != current {
+        return Err("The conversation changed".into());
+    }
+    let scope = scope.ok_or("Choose a shared conversation")?;
+    let target = uuid::Uuid::parse_str(&target).map_err(|_| "Invalid message ID")?;
+    let req = reqwest::Client::new()
+        .post(format!("{}/api/v1/continuity/events", base_url()))
+        .bearer_auth(bearer().await?);
+    reply(
+        scope
+            .pin(req)
+            .json(&scope.forget(target))
+            .send()
+            .await
+            .map_err(unreachable_error)?,
+    )
+    .await?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn shared_jobs(state: State<'_, AppState>, session: String) -> Result<Value, String> {
+    let (current, scope) = session_request(&state).await?;
+    if session != current {
+        return Err("The conversation changed".into());
+    }
+    let s = scope.ok_or("Choose a shared conversation")?;
+    s.read(
+        &reqwest::Client::new(),
+        &base_url(),
+        &bearer().await?,
+        &format!("continuity/jobs?conversation_id={}", s.conversation),
+    )
+    .await
+}
+
+async fn scoped_bearer(
+    request: reqwest::RequestBuilder,
+    scope: Option<continuity::Scope>,
+) -> Result<reqwest::RequestBuilder, String> {
+    let authorized = request.bearer_auth(bearer().await?);
+    Ok(match scope {
+        Some(s) => s.pin(authorized),
+        None => authorized,
+    })
 }
 
 /// Attach a file from disk to the open conversation.
 #[tauri::command]
 async fn attach_file(state: State<'_, AppState>, path: String) -> Result<Value, String> {
-    let session = session_id(&state).await?;
+    let (session, scope) = session_request(&state).await?;
     let bytes = tokio::fs::read(&path)
         .await
         .map_err(|e| format!("could not read the file: {e}"))?;
@@ -148,16 +269,18 @@ async fn attach_file(state: State<'_, AppState>, path: String) -> Result<Value, 
         reqwest::multipart::Part::bytes(bytes).file_name(name),
     );
     reply(
-        reqwest::Client::new()
-            .post(format!(
+        scoped_bearer(
+            reqwest::Client::new().post(format!(
                 "{}/api/v1/companion/sessions/{session}/files",
                 base_url()
-            ))
-            .bearer_auth(bearer().await?)
-            .multipart(form)
-            .send()
-            .await
-            .map_err(unreachable_error)?,
+            )),
+            scope,
+        )
+        .await?
+        .multipart(form)
+        .send()
+        .await
+        .map_err(unreachable_error)?,
     )
     .await
 }
@@ -173,21 +296,23 @@ async fn send_spoken(
         return Err("the clip must be sent as raw bytes".into());
     };
     let pcm = pcm.clone();
-    let session = session_id(&state).await?;
+    let (session, scope) = session_request(&state).await?;
     reply(
-        reqwest::Client::new()
-            .post(format!(
+        scoped_bearer(
+            reqwest::Client::new().post(format!(
                 "{}/api/v1/companion/sessions/{session}/spoken",
                 base_url()
-            ))
-            .bearer_auth(bearer().await?)
-            .header("x-sample-rate", "24000")
-            .header("x-channels", "1")
-            .header("x-encoding", "pcm_s16le")
-            .body(pcm)
-            .send()
-            .await
-            .map_err(unreachable_error)?,
+            )),
+            scope,
+        )
+        .await?
+        .header("x-sample-rate", "24000")
+        .header("x-channels", "1")
+        .header("x-encoding", "pcm_s16le")
+        .body(pcm)
+        .send()
+        .await
+        .map_err(unreachable_error)?,
     )
     .await
 }
@@ -222,16 +347,18 @@ async fn download_file(
     file_id: String,
     path: String,
 ) -> Result<(), String> {
-    let session = session_id(&state).await?;
-    let response = reqwest::Client::new()
-        .get(format!(
+    let (session, scope) = session_request(&state).await?;
+    let response = scoped_bearer(
+        reqwest::Client::new().get(format!(
             "{}/api/v1/companion/sessions/{session}/files/{file_id}",
             base_url()
-        ))
-        .bearer_auth(bearer().await?)
-        .send()
-        .await
-        .map_err(unreachable_error)?;
+        )),
+        scope,
+    )
+    .await?
+    .send()
+    .await
+    .map_err(unreachable_error)?;
     if !response.status().is_success() {
         return Err(reply(response).await.err().unwrap_or_default());
     }
@@ -292,7 +419,8 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            auth::configure_service(&app.config().identifier).map_err(std::io::Error::other)?;
+            auth::configure_service(&app.config().identifier, &base_url())
+                .map_err(std::io::Error::other)?;
             app.manage(AppState::default());
             Ok(())
         })
@@ -301,6 +429,10 @@ pub fn run() {
             sign_in,
             sign_out,
             start_conversation,
+            close_conversation,
+            shared_history,
+            shared_jobs,
+            forget_shared_message,
             send_event,
             attach_file,
             send_spoken,

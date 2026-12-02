@@ -7,6 +7,8 @@ import { Coding } from "./Coding";
 import { hostedRestore } from "./hosted";
 import { VoicePlayer, type AudioFrame } from "./voice";
 import { Listener, type ListenState } from "./listen";
+import { SharedThread } from "./SharedThread";
+import type { SharedSession } from "./shared";
 import "./App.css";
 
 type Item =
@@ -21,7 +23,7 @@ type Item =
   | { kind: "work"; key: string; title: string; sentence: string }
   | { kind: "note"; key: string; text: string; error?: boolean };
 
-type AmosEvent = { type: string; seq?: number; payload: Record<string, any> };
+type AmosEvent = { session_id?: string; type: string; seq?: number; payload: Record<string, any> };
 
 const OUTCOME_WORDS: Record<string, string> = {
   approved: "Approved.",
@@ -55,6 +57,24 @@ export default function App() {
   const listener = useRef<Listener | null>(null);
   const [level, setLevel] = useState(0);
   const autoStarted = useRef(false);
+  const [stream, setStream] = useState<"company" | "personal" | null>(null);
+  const [shared, setShared] = useState<SharedSession | null>(null);
+  const retired = useRef(new Set<string>());
+  const activeSession = useRef("");
+  const [sharedCursor, recordCursor] = useState(0);
+  const clearAfter = useRef(0);
+  const revoke = useCallback(() => {
+    const session = activeSession.current;
+    if (session) {
+      retired.current.add(session);
+      void invoke("close_conversation", {session}).catch(() => undefined);
+    }
+    activeSession.current = "";
+    setReplying(false);
+    listener.current?.stop(); player.current.stop();
+    setShared(null); setDraft(""); setItems([]); setConnection("signed_out"); setSignedIn(false);
+    autoStarted.current = false;
+  }, []);
 
   const diag = useCallback((line: string) => void invoke("log_line", { line }).catch(() => undefined), []);
   const add = useCallback((item: Item) => setItems((all) => [...all, item]), []);
@@ -70,6 +90,7 @@ export default function App() {
 
   useEffect(() => {
     const onEvent = listen<AmosEvent>("amos-event", ({ payload: event }) => {
+      if (event.session_id && retired.current.has(event.session_id)) return;
       if (typeof event.seq === "number") {
         if (seen.current.has(event.seq)) return;
         seen.current.add(event.seq);
@@ -130,15 +151,16 @@ export default function App() {
           break;
       }
     });
-    const onConnection = listen<{ state: string; error?: string }>("amos-connection", ({ payload }) => {
+    const onConnection = listen<{ session_id?: string; state: string; error?: string }>("amos-connection", ({ payload }) => {
+      if (payload.session_id && retired.current.has(payload.session_id)) return;
       setConnection(payload.state);
-      if (payload.state === "signed_out") setSignedIn(false);
+      if (payload.state === "signed_out") revoke();
     });
     return () => {
       onEvent.then((stop) => stop());
       onConnection.then((stop) => stop());
     };
-  }, [add, update]);
+  }, [add, update, revoke]);
 
   const speakRef = useRef(speak);
   useEffect(() => {
@@ -158,7 +180,12 @@ export default function App() {
     }
   }
 
-  async function openConversation() {
+  async function openConversation(kind: "company" | "personal" | null = null) {
+    autoStarted.current = false;
+    clearAfter.current = 0;
+    recordCursor(0);
+    setStream(kind);
+    setDraft(""); setShared(null); setItems([]);
     setView("conversation");
     if (signedIn !== null) return;
     setBusy(true);
@@ -178,7 +205,7 @@ export default function App() {
     await invoke("sign_out");
     setItems([]);
     setConnection("idle");
-    setSignedIn(false);
+    revoke();
   }
 
   async function startConversation(chosen: "included" | "frontier" = model) {
@@ -186,10 +213,17 @@ export default function App() {
     setError(null);
     player.current.unlock();
     try {
+      if (activeSession.current) retired.current.add(activeSession.current);
+      listener.current?.stop();
+      player.current.stop();
       seen.current = new Set();
-      setItems([]);
-      await invoke("start_conversation", { model: chosen, speak });
+      setItems([]); setShared(null); setReplying(false); setConnection("connecting");
+      const session = await invoke<SharedSession>("start_conversation", { model: chosen, speak, shared: stream, clearAfter: clearAfter.current, expectedConversation: shared?.continuity_id });
+      activeSession.current = session.session_id;
+      if (stream) setShared(session);
     } catch (e) {
+      setConnection("idle");
+      if (String(e).includes("Membership unavailable")) revoke();
       setError(String(e));
     } finally {
       setBusy(false);
@@ -367,6 +401,8 @@ export default function App() {
         <p>Work on a repository or open your hosted assistant.</p>
         <div className="launch-actions">
           <button className="primary" onClick={openCoding}>Coding</button>
+          <button onClick={() => void openConversation("company")}>Continue company conversation</button>
+          <button onClick={() => void openConversation("personal")}>Continue personal conversation</button>
           <button onClick={() => void openConversation()}>Hosted conversation</button>
         </div>
         <p className="fine">Coding with Home Qwen needs no AMOS cloud sign-in. Hosted conversation uses your saved AMOS session or asks you to sign in.</p>
@@ -377,7 +413,7 @@ export default function App() {
   if (signedIn === null) return <main className="center"><div className="welcome">
     <p>{busy ? "Opening hosted conversation…" : "Hosted conversation could not be opened."}</p>
     {error && <p className="error">{error}</p>}
-    {!busy && <button onClick={() => void openConversation()}>Try again</button>}
+    {!busy && <button onClick={() => void openConversation(stream)}>Try again</button>}
     <button onClick={() => setView("launch")}>Home</button>
     <button onClick={openCoding}>Coding</button>
   </div></main>;
@@ -403,12 +439,12 @@ export default function App() {
     );
   }
 
-  const live = connection === "open" || connection === "reconnecting" || connection === "retrying";
+  const live = connection === "open" || (!stream && (connection === "reconnecting" || connection === "retrying"));
 
   return (
     <main className="app">
       <header>
-        <strong>AMOS</strong>
+        <strong>{stream ? (stream === "company" ? "Company" : "Personal") + (shared ? " · " + shared.tenant_id.slice(0,8) : "") : "AMOS"}</strong>
         <div className="controls">
           <button onClick={openCoding}>Coding</button>
           <label className="switch">
@@ -423,8 +459,8 @@ export default function App() {
             <option value="included">Included model</option>
             <option value="frontier">Frontier model</option>
           </select>
-          <button onClick={() => void startConversation()} disabled={busy}>
-            New conversation
+          <button onClick={() => { if (shared) clearAfter.current = sharedCursor; void startConversation(); }} disabled={busy || (!!shared && !sharedCursor)}>
+            {stream ? "Clear context" : "New conversation"}
           </button>
           <button className="quiet" onClick={signOut}>
             Sign out
@@ -435,13 +471,15 @@ export default function App() {
       {error && <div className="banner error">{error}</div>}
 
       <section className="log" aria-live="polite">
-        {items.length === 0 && (
+        {shared && <SharedThread key={shared.session_id} session={shared} onCursor={recordCursor} onRevoked={revoke} />}
+        {shared && replying && <p className="meta">AMOS is replying…</p>}
+        {items.length === 0 && !shared && (
           <div className="empty">
             <p>{live ? "Press Talk and speak, or type below." : busy ? "Connecting…" : "Not connected."}</p>
             {!live && !busy && <button onClick={() => void startConversation()}>Try again</button>}
           </div>
         )}
-        {items.map((item) => {
+        {items.filter(item => !shared || (item.kind !== "reply" && item.kind !== "me")).map((item) => {
           switch (item.kind) {
             case "me":
               return <p key={item.key} className="me">{item.text}</p>;

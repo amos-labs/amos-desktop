@@ -73,6 +73,24 @@ try {
     const question = ${JSON.stringify(question)};
     window.calls = 0;
     window.__TAURI_INTERNALS__ = { transformCallback: () => 1, invoke: async (cmd, args) => {
+      if (cmd === "auth_status") return {signed_in:true};
+      if (cmd === "start_conversation") {
+        if (args.shared !== "company") throw Error("wrong stream");
+        return {session_id:"session",tenant_id:"test-company",continuity_id:"shared"};
+      }
+      if (cmd === "shared_history") {
+        if (sessionStorage.getItem("revoked")) throw Error("Membership unavailable (HTTP 403)");
+        const messages = [{seq:1,event:{event_id:"a",kind:"user",text:"Friday",conversation_id:"shared"}},
+          {seq:2,event:{event_id:"b",kind:"user",supersedes:"a",text:"Change the deadline to Tuesday",conversation_id:"shared"}}];
+        if (sessionStorage.getItem("forgot")) messages.push({seq:3,event:{event_id:"f",kind:"forget",target:"a",conversation_id:"shared"}});
+        return {events:messages.filter(e=>e.seq>args.after),more:false};
+      }
+      if (cmd === "shared_jobs") return {jobs:[{device_id:"desktop",job_id:"original-job",title:"Tuesday draft",status:"running",reported_at:"2026-12-02T12:00:00Z"}]};
+      if (cmd === "forget_shared_message") {
+        if (args.target !== "a" || args.session !== "session") throw Error("wrong forget target");
+        sessionStorage.setItem("forgot","1");
+        return;
+      }
       if (cmd === "coding_inbox") {
         const answer = sessionStorage.getItem("answer");
         const snapshot = answer ? { questions: [], answers: [{ ...question, answer }] } : { questions: [question], answers: [] };
@@ -125,10 +143,23 @@ try {
   await openCoding();
   await waitFor(() => evaluate("document.querySelector('.worker-history .coding-summary')?.textContent === 'rows'"));
   console.log("Worker inbox rendered, rejected a double submit and stale poll, and restored answered history on reopening.");
+  await request("Page.reload", {});
+  await waitFor(() => evaluate("!!button('Continue company conversation')"));
+  await evaluate("button('Continue company conversation').click()");
+  await waitFor(() => evaluate("document.body.innerText.includes('Change the deadline to Tuesday')"));
+  assert.ok(await evaluate("document.body.textContent.includes('Amends an earlier message') && document.body.textContent.includes('Tuesday draft')"));
+  await evaluate("button('Forget').click()");
+  await waitFor(() => evaluate("!!button('Confirm forget')"));
+  await evaluate("button('Confirm forget').click()");
+  await waitFor(() => evaluate("document.body.innerText.includes('Change the deadline to Tuesday') && !document.body.innerText.includes('Friday')"));
+  await evaluate("sessionStorage.setItem('revoked','1')");
+  await waitFor(() => evaluate("!!button('Sign in')"));
+  assert.equal(await evaluate("document.body.textContent.includes('Tuesday')"),false);
+  console.log("Shared conversation rendered its amendment and running job, applied forget, and cleared on revocation.");
 } finally {
   ws?.close();
   chrome.kill();
   await exited;
   server.close();
-  await rm(profile, { recursive: true, force: true });
+  await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }
