@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { invoke } from "@tauri-apps/api/core";
 
 type WorkerQuestion = {
   owner: string; job: string; question: string; text: string; task: string;
   agent: string; assignment?: string | null; shared: boolean;
 };
-type Inbox = { questions: WorkerQuestion[]; answers: (WorkerQuestion & { answer: string })[] };
+type WorkerDecision = {action: string; job: string; owner: string; company?: string; status: string; summary: string; shared: boolean};
+type Inbox = { decisions?: WorkerDecision[]; questions: WorkerQuestion[]; answers: (WorkerQuestion & { answer: string })[] };
 
 function identity(question: WorkerQuestion) {
   return [question.owner, question.job, question.question].join("/");
@@ -100,6 +102,24 @@ export function WorkerInbox() {
     }
   }
 
+  async function decide(d: WorkerDecision, choice: "approve" | "decline") {
+    if (sending.current) return;
+    sending.current = true;
+    ++generation.current;
+    loading.current = false;
+    setSubmitting(d.action);
+    try {
+      await invoke("coding_decide", {owner: d.owner, job: d.job, action: d.action, choice});
+      setReceipt(choice === "approve" ? "Approval delivered to the local worker." : "Decision declined.");
+    } catch (failure) {
+      setError(String(failure));
+    } finally {
+      sending.current = false;
+      setSubmitting("");
+      void refresh();
+    }
+  }
+
   return <section className="card coding-form" aria-labelledby="worker-questions">
     <div className="inbox-heading"><h2 id="worker-questions">Worker questions</h2>
       <button onClick={refresh} disabled={!!submitting}>Refresh inbox</button></div>
@@ -108,6 +128,15 @@ export function WorkerInbox() {
     {inbox?.questions.length === 0 && <p className="fine">No workers are waiting for an answer.</p>}
     {inbox?.questions.map(q => <Question key={identity(q)} question={q} busy={!!submitting}
       sending={submitting === identity(q)} onAnswer={answer} />)}
+    {inbox?.decisions?.map(d => <div key={d.action} className="worker-question">
+      <strong>Worker decision · {d.status.split("_").join(" ")}</strong>
+      <p>{d.company || "Personal"} · Job <code>{d.job}</code></p><p>{d.summary}</p>
+      {["awaiting_decision", "pending"].includes(d.status) && (d.shared && /^[a-f0-9]{32}$/.test(d.action)
+        ? <button onClick={() => void openUrl("https://app.amoslabs.com/worker-decisions/" + d.action)
+            .catch(failure => setError(String(failure)))}>Review decision</button>
+        : <div><button disabled={!!submitting} onClick={() => void decide(d, "approve")}>Approve isolated database</button>
+            <button disabled={!!submitting} onClick={() => void decide(d, "decline")}>Decline</button></div>)}
+    </div>)}
     {receipt && <p role="status">{receipt}</p>}
     {!!inbox?.answers.length && <details><summary>Recent answers ({inbox.answers.length})</summary>
       {inbox.answers.map(q => <div key={identity(q)} className="worker-history">

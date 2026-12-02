@@ -309,7 +309,8 @@ pub fn run() {
             coding::coding_start,
             coding::coding_show,
             coding::coding_inbox,
-            coding::coding_answer
+            coding::coding_answer,
+            coding::coding_decide
         ])
         .run(tauri::generate_context!())
         .expect("error while running AMOS Desktop");

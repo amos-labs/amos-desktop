@@ -63,7 +63,20 @@ pub struct WorkerAnswer {
 }
 
 #[derive(Serialize, Deserialize)]
+pub struct WorkerDecision {
+    action: String,
+    job: String,
+    owner: String,
+    company: Option<String>,
+    status: String,
+    summary: String,
+    shared: bool,
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct WorkerInbox {
+    #[serde(default)]
+    decisions: Vec<WorkerDecision>,
     questions: Vec<WorkerQuestion>,
     #[serde(default)]
     answers: Vec<WorkerAnswer>,
@@ -164,9 +177,9 @@ async fn run_at(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .map_err(
-            |_| "Could not start the installed AMOS coding harness. Check its installation.",
-        )?;
+        .map_err(|_| {
+            "Could not start the installed AMOS coding harness. Check its installation."
+        })?;
     let stdout = child
         .stdout
         .take()
@@ -197,9 +210,9 @@ async fn run_at(
         )
     })
     .await
-    .map_err(
-        |_| "The coding harness took too long to respond. Check local jobs before starting again.",
-    )??;
+    .map_err(|_| {
+        "The coding harness took too long to respond. Check local jobs before starting again."
+    })??;
     if !result.0.success() {
         // Raw subprocess errors can contain provider secrets or source text.
         return Err("The coding harness could not complete this request. Check its local setup and repository status.".into());
@@ -339,16 +352,14 @@ mod tests {
     #[test]
     fn rejects_unknown_provider_and_relative_repository() {
         for (provider, repo) in [("other", "/tmp"), ("amos-local", "repo")] {
-            assert!(
-                start_args(StartRequest {
-                    repo: repo.into(),
-                    provider: provider.into(),
-                    task: "Fix it".into(),
-                    share_patch: true,
-                    check: None
-                })
-                .is_err()
-            );
+            assert!(start_args(StartRequest {
+                repo: repo.into(),
+                provider: provider.into(),
+                task: "Fix it".into(),
+                share_patch: true,
+                check: None
+            })
+            .is_err());
         }
     }
 
@@ -409,4 +420,15 @@ mod tests {
         assert!(bounded_output(&b"too much"[..], 3).await.is_err());
         assert_eq!(bounded_output(&b"ok"[..], 3).await.unwrap(), b"ok");
     }
+}
+
+#[tauri::command]
+pub async fn coding_decide(owner:String,job:String,action:String,choice:String)->Result<(),String> {
+    if !valid_id(&job) || action.len()!=32 || !action.bytes().all(|c| c.is_ascii_hexdigit())
+        || owner.is_empty() || owner.len()>64 || !owner.bytes().all(|c|c.is_ascii_alphanumeric() || matches!(c,b'-'|b'_'|b'.'))
+        || !matches!(choice.as_str(),"approve"|"decline"){
+        return Err("Select a current worker decision.".into());
+    }
+    run(vec!["coding".into(),"decide".into(),"--owner".into(),owner,"--job".into(),job,"--action".into(),action,"--choice".into(),choice],None,15).await?;
+    Ok(())
 }

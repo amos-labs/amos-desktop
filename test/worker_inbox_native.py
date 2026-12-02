@@ -1,6 +1,6 @@
 """Drive the release binary and installed harness on their own Wayland display.
 
-Run on Omarchy after a release build, with a sibling coding-harness checkout.
+Run on Omarchy after a release build, with a sibling amos-agent-cli checkout.
 The model fixture supplies a blocking question and counts resumed turns.
 """
 from contextlib import ExitStack
@@ -17,7 +17,7 @@ import time
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-HARNESS = ROOT.parent / "coding-harness"
+HARNESS = ROOT.parent / "amos-agent-cli"
 sys.path.insert(0, str(HARNESS))
 import computer_use
 import jobs
