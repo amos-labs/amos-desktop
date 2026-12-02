@@ -12,6 +12,22 @@ pub struct Scope {
 }
 
 impl Scope {
+    pub async fn resolve(
+        http: &Client,
+        base: &str,
+        token: &str,
+        kind: &str,
+        device: Uuid,
+    ) -> Result<Self, String> {
+        let response = http
+            .get(format!("{base}/api/v1/continuity/identity"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(super::unreachable_error)?;
+        Self::from_identity(&super::reply(response).await?, kind, device)
+    }
+
     pub fn from_identity(identity: &Value, kind: &str, device: Uuid) -> Result<Self, String> {
         let field = match kind {
             "company" => "company_conversation_id",
@@ -43,6 +59,11 @@ impl Scope {
                "device_id":self.device,"clear_after":after})
     }
 
+    pub fn forget(&self, target: Uuid) -> Value {
+        json!({"event_id":Uuid::new_v4(),"kind":"forget","conversation_id":self.conversation,
+               "device_id":self.device,"topic_id":"desktop","target":target})
+    }
+
     pub async fn read(
         &self,
         http: &Client,
@@ -56,5 +77,148 @@ impl Scope {
             .await
             .map_err(super::unreachable_error)?;
         super::reply(response).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    #[test]
+    fn membership_selects_the_stream_and_pins_every_request() {
+        let tenant = Uuid::new_v4();
+        let user = Uuid::new_v4();
+        let device = Uuid::new_v4();
+        let company = Uuid::new_v4();
+        let personal = Uuid::new_v4();
+        let identity = json!({"tenant_id":tenant,"user_id":user,"company_conversation_id":company,"personal_conversation_id":personal});
+        for (kind, id) in [("company", company), ("personal", personal)] {
+            let scope = Scope::from_identity(&identity, kind, device).unwrap();
+            let body = scope.session_body("included", 12);
+            assert_eq!(body["continuity_id"], json!(id));
+            assert_eq!(body["device_id"], json!(device));
+            assert_eq!(body["clear_after"], 12);
+            let http = scope
+                .pin(Client::new().get("http://localhost"))
+                .build()
+                .unwrap();
+            let socket = crate::conversation::socket_request(
+                "http://localhost",
+                "session",
+                "test",
+                Some(&scope),
+            )
+            .unwrap();
+            for (key, expected) in [("x-amos-user", user), ("x-amos-tenant", tenant)] {
+                assert_eq!(http.headers()[key].to_str().unwrap(), expected.to_string());
+                assert_eq!(
+                    socket.headers()[key].to_str().unwrap(),
+                    expected.to_string()
+                );
+            }
+        }
+        assert!(Scope::from_identity(&identity, "unknown", device).is_err());
+        assert!(Scope::from_identity(&json!({}), "company", device).is_err());
+    }
+
+    // Invoked with an ephemeral membership by the platform workstation handoff fixture.
+    #[tokio::test]
+    #[ignore = "requires the CLI worker and platform handoff fixture"]
+    async fn desktop_workstation_handoff() {
+        let base = std::env::var("HANDOFF_TEST_ORIGIN").unwrap();
+        let token = std::env::var("HANDOFF_TEST_TOKEN").unwrap();
+        assert!(base.starts_with("http://127.0.0.1:"));
+        let http = Client::new();
+        let scope = Scope::resolve(&http, &base, &token, "company", Uuid::new_v4())
+            .await
+            .unwrap();
+        let history = scope
+            .read(
+                &http,
+                &base,
+                &token,
+                &format!(
+                    "continuity/events?conversation_id={}&after=0",
+                    scope.conversation
+                ),
+            )
+            .await
+            .unwrap();
+        let events = history["events"].as_array().unwrap();
+        assert!(events.iter().any(|e| e["event"]["text"]
+            == "Change Friday to Tuesday. Keep it a draft."
+            && e["event"]["supersedes"].is_string()));
+        let reports = scope
+            .read(
+                &http,
+                &base,
+                &token,
+                &format!("continuity/jobs?conversation_id={}", scope.conversation),
+            )
+            .await
+            .unwrap();
+        assert!(
+            reports["jobs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|j| j["status"] == "running")
+        );
+        let create = scope
+            .pin(
+                http.post(format!("{base}/api/v1/companion/sessions"))
+                    .bearer_auth(&token),
+            )
+            .json(&scope.session_body("included", 0));
+        let session = crate::reply(create.send().await.unwrap()).await.unwrap();
+        let id = session["session_id"].as_str().unwrap();
+        let connect = || {
+            tokio_tungstenite::connect_async(
+                crate::conversation::socket_request(&base, id, &token, Some(&scope)).unwrap(),
+            )
+        };
+        let (mut ws, _) = connect().await.unwrap();
+        let message = |kind: &str, payload: Value| {
+            Message::Text(json!({"type":kind,"schema_version":1,"payload":payload}).to_string())
+        };
+        ws.send(message("session.start", json!({"speak":false})))
+            .await
+            .unwrap();
+        for input in [
+            "Where were we, and what's still running?",
+            "Add a short risks section to that draft.",
+        ] {
+            ws.send(message("turn.commit", json!({"text":input})))
+                .await
+                .unwrap();
+            let mut reconnect = input.starts_with("Add");
+            tokio::time::timeout(std::time::Duration::from_secs(12), async {
+                loop {
+                    let frame = ws.next().await.unwrap().unwrap();
+                    if !frame.is_text() {
+                        continue;
+                    }
+                    let event: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                    if reconnect && event["type"] == "response.begin" {
+                        ws.close(None).await.unwrap();
+                        ws = connect().await.unwrap().0;
+                        ws.send(message(
+                            "session.resume",
+                            json!({"speak":false,"last_server_seq":event["seq"]}),
+                        ))
+                        .await
+                        .unwrap();
+                        reconnect = false;
+                    } else if event["type"] == "response.done" {
+                        assert_eq!(event["payload"]["status"], "completed");
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        }
     }
 }

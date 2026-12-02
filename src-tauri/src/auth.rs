@@ -56,8 +56,13 @@ fn entry(account: &str) -> Result<keyring::Entry, String> {
 /// Select the compiled app's namespace without reading or changing any credential.
 /// Production retains com.amoslabs.desktop; separately identified previews do not
 /// access that app's tokens or approval key.
-pub fn configure_service(identifier: &str) -> Result<(), &'static str> {
-    configure_namespace(&SERVICE, identifier)
+pub fn configure_service(identifier: &str, origin: &str) -> Result<(), &'static str> {
+    if origin == "https://app.amoslabs.com" {
+        return configure_namespace(&SERVICE, identifier);
+    }
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(origin.as_bytes());
+    configure_namespace(&SERVICE, &format!("{identifier}.{digest:x}"))
 }
 
 fn configure_namespace(service: &OnceLock<String>, identifier: &str) -> Result<(), &'static str> {

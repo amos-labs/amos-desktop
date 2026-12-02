@@ -61,12 +61,16 @@ export default function App() {
   const [shared, setShared] = useState<SharedSession | null>(null);
   const retired = useRef(new Set<string>());
   const activeSession = useRef("");
-  const sharedCursor = useRef(0);
+  const [sharedCursor, recordCursor] = useState(0);
   const clearAfter = useRef(0);
-  const recordCursor = useCallback((cursor: number) => {sharedCursor.current = cursor;}, []);
   const revoke = useCallback(() => {
-    if (activeSession.current) retired.current.add(activeSession.current);
+    const session = activeSession.current;
+    if (session) {
+      retired.current.add(session);
+      void invoke("close_conversation", {session}).catch(() => undefined);
+    }
     activeSession.current = "";
+    setReplying(false);
     listener.current?.stop(); player.current.stop();
     setShared(null); setDraft(""); setItems([]); setConnection("signed_out"); setSignedIn(false);
     autoStarted.current = false;
@@ -179,7 +183,7 @@ export default function App() {
   async function openConversation(kind: "company" | "personal" | null = null) {
     autoStarted.current = false;
     clearAfter.current = 0;
-    sharedCursor.current = 0;
+    recordCursor(0);
     setStream(kind);
     setDraft(""); setShared(null); setItems([]);
     setView("conversation");
@@ -213,11 +217,13 @@ export default function App() {
       listener.current?.stop();
       player.current.stop();
       seen.current = new Set();
-      setItems([]); setShared(null); setConnection("connecting");
-      const session = await invoke<SharedSession>("start_conversation", { model: chosen, speak, shared: stream, clearAfter: clearAfter.current });
+      setItems([]); setShared(null); setReplying(false); setConnection("connecting");
+      const session = await invoke<SharedSession>("start_conversation", { model: chosen, speak, shared: stream, clearAfter: clearAfter.current, expectedConversation: shared?.continuity_id });
       activeSession.current = session.session_id;
       if (stream) setShared(session);
     } catch (e) {
+      setConnection("idle");
+      if (String(e).includes("Membership unavailable")) revoke();
       setError(String(e));
     } finally {
       setBusy(false);
@@ -407,7 +413,7 @@ export default function App() {
   if (signedIn === null) return <main className="center"><div className="welcome">
     <p>{busy ? "Opening hosted conversation…" : "Hosted conversation could not be opened."}</p>
     {error && <p className="error">{error}</p>}
-    {!busy && <button onClick={() => void openConversation()}>Try again</button>}
+    {!busy && <button onClick={() => void openConversation(stream)}>Try again</button>}
     <button onClick={() => setView("launch")}>Home</button>
     <button onClick={openCoding}>Coding</button>
   </div></main>;
@@ -433,7 +439,7 @@ export default function App() {
     );
   }
 
-  const live = connection === "open" || connection === "reconnecting" || connection === "retrying";
+  const live = connection === "open" || (!stream && (connection === "reconnecting" || connection === "retrying"));
 
   return (
     <main className="app">
@@ -453,7 +459,7 @@ export default function App() {
             <option value="included">Included model</option>
             <option value="frontier">Frontier model</option>
           </select>
-          <button onClick={() => { if (shared) clearAfter.current = sharedCursor.current; void startConversation(); }} disabled={busy || (!!shared && !sharedCursor.current)}>
+          <button onClick={() => { if (shared) clearAfter.current = sharedCursor; void startConversation(); }} disabled={busy || (!!shared && !sharedCursor)}>
             {stream ? "Clear context" : "New conversation"}
           </button>
           <button className="quiet" onClick={signOut}>

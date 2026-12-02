@@ -37,7 +37,15 @@ npm run tauri build          # AMOS.app / .dmg on a Mac, .msi / setup.exe on Win
 - **Pages:** `display.present` with `render: sandboxed_frame` goes in an iframe
   with every sandbox permission off.
 
-The current client requires the AMOS companion API for sign-in, speech and conversation. A standalone OpenAI-compatible model endpoint does not implement that API. iPhone conversation sync is outside this build.
+The current client requires the AMOS companion API for sign-in, speech and conversation. A standalone OpenAI-compatible model endpoint does not implement that API. The Mac and Omarchy clients can continue a shared conversation when the platform supplies the Continuity endpoints.
+
+## Continue from Omarchy to terminal to Mac
+
+Open the AMOS bar widget on Omarchy and choose **Continue in terminal**. In the terminal, use `/continuity connect` for production (or `/continuity connect <staging-origin>`) and `/continuity company`. Use `/continuity personal` for the personal stream. On the Mac, launch AMOS Desktop, choose the matching conversation, and sign in as the same operator in the same company and environment. A staging app started with `AMOS_BASE_URL` keeps its credentials separate from production.
+
+The desktop reloads shared messages and job reports while visible. **Clear context** starts a fresh model context and keeps the journal. **Forget** asks for confirmation and removes the selected message from the shared journal. To verify a handoff, correct a deadline in the terminal, ask about it on the Mac, revise the running job, and verify the original job ID and a single copy of the exchange back in the terminal. Lincoln’s iPhone build joins this same test when available.
+
+The **Mac desktop handoff** workflow on the feature branch builds and launches a test app and uploads it as `AMOS-macOS-test`. Release signing, notarization, and the public download are separate steps.
 
 ## Local coding on Mac and Omarchy
 

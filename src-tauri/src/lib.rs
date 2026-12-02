@@ -81,6 +81,17 @@ async fn sign_out(state: State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+async fn close_conversation(state: State<'_, AppState>, session: String) -> Result<(), String> {
+    let mut current = state.conversation.lock().await;
+    if current.as_ref().is_some_and(|c| c.session_id == session) {
+        if let Some(old) = current.take() {
+            old.close();
+        }
+    }
+    Ok(())
+}
+
 /// Start a conversation and open its socket. `model` is `included` or
 /// `frontier`; `speak` asks the platform to voice replies.
 #[tauri::command]
@@ -91,6 +102,7 @@ async fn start_conversation(
     speak: bool,
     shared: Option<String>,
     clear_after: Option<i64>,
+    expected_conversation: Option<String>,
 ) -> Result<Value, String> {
     let base = base_url();
     let http = reqwest::Client::new();
@@ -100,22 +112,21 @@ async fn start_conversation(
         previous.close();
     }
     let scope = if let Some(kind) = shared.as_deref() {
-        let identity = reply(
-            http.get(format!("{base}/api/v1/continuity/identity"))
-                .bearer_auth(&token)
-                .send()
-                .await
-                .map_err(unreachable_error)?,
+        Some(
+            continuity::Scope::resolve(&http, &base, &token, kind, auth::approval_key()?.id)
+                .await?,
         )
-        .await?;
-        Some(continuity::Scope::from_identity(
-            &identity,
-            kind,
-            auth::approval_key()?.id,
-        )?)
     } else {
         None
     };
+    if let Some(expected) = expected_conversation {
+        if !scope
+            .as_ref()
+            .is_some_and(|s| s.conversation.to_string() == expected)
+        {
+            return Err("Membership unavailable (conversation changed)".into());
+        }
+    }
     let create = http
         .post(format!("{base}/api/v1/companion/sessions"))
         .bearer_auth(&token);
@@ -185,6 +196,33 @@ async fn shared_history(
         ),
     )
     .await
+}
+
+#[tauri::command]
+async fn forget_shared_message(
+    state: State<'_, AppState>,
+    session: String,
+    target: String,
+) -> Result<(), String> {
+    let (current, scope) = session_request(&state).await?;
+    if session != current {
+        return Err("The conversation changed".into());
+    }
+    let scope = scope.ok_or("Choose a shared conversation")?;
+    let target = uuid::Uuid::parse_str(&target).map_err(|_| "Invalid message ID")?;
+    let req = reqwest::Client::new()
+        .post(format!("{}/api/v1/continuity/events", base_url()))
+        .bearer_auth(bearer().await?);
+    reply(
+        scope
+            .pin(req)
+            .json(&scope.forget(target))
+            .send()
+            .await
+            .map_err(unreachable_error)?,
+    )
+    .await?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -381,7 +419,8 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            auth::configure_service(&app.config().identifier).map_err(std::io::Error::other)?;
+            auth::configure_service(&app.config().identifier, &base_url())
+                .map_err(std::io::Error::other)?;
             app.manage(AppState::default());
             Ok(())
         })
@@ -390,8 +429,10 @@ pub fn run() {
             sign_in,
             sign_out,
             start_conversation,
+            close_conversation,
             shared_history,
             shared_jobs,
+            forget_shared_message,
             send_event,
             attach_file,
             send_spoken,

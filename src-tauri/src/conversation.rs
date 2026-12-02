@@ -45,6 +45,24 @@ fn socket_url(base: &str, session_id: &str) -> String {
     format!("{ws}/api/v1/companion/sessions/{session_id}/events")
 }
 
+pub(crate) fn socket_request(
+    base: &str,
+    id: &str,
+    token: &str,
+    scope: Option<&crate::continuity::Scope>,
+) -> Option<tokio_tungstenite::tungstenite::http::Request<()>> {
+    let mut req = socket_url(base, id).into_client_request().ok()?;
+    req.headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().ok()?);
+    if let Some(s) = scope {
+        req.headers_mut()
+            .insert("x-amos-tenant", s.tenant.to_string().parse().ok()?);
+        req.headers_mut()
+            .insert("x-amos-user", s.user.to_string().parse().ok()?);
+    }
+    Some(req)
+}
+
 /// Open the socket for a session and keep it open until closed.
 pub fn open(
     app: AppHandle,
@@ -76,21 +94,9 @@ pub fn open(
                     break;
                 }
             };
-            let mut request = match socket_url(&base, &id).into_client_request() {
-                Ok(request) => request,
-                Err(_) => break,
+            let Some(request) = socket_request(&base, &id, &token, pinned.as_ref()) else {
+                break;
             };
-            if let Ok(value) = format!("Bearer {token}").parse() {
-                request.headers_mut().insert("authorization", value);
-            }
-            if let Some(scope) = &pinned {
-                request
-                    .headers_mut()
-                    .insert("x-amos-tenant", scope.tenant.to_string().parse().unwrap());
-                request
-                    .headers_mut()
-                    .insert("x-amos-user", scope.user.to_string().parse().unwrap());
-            }
             match tokio_tungstenite::connect_async(request).await {
                 Ok((socket, _)) => {
                     attempt = 0;
@@ -130,7 +136,8 @@ pub fn open(
                                 drop(guard);
                                 match incoming {
                                     Some(Ok(Message::Text(text))) => {
-                                        if let Ok(event) = serde_json::from_str::<Value>(&text) {
+                                        if let Ok(mut event @ Value::Object(_)) = serde_json::from_str::<Value>(&text) {
+                                            event["session_id"] = json!(id);
                                             if let Some(seq) = event["seq"].as_i64() {
                                                 last_seq.fetch_max(seq, Ordering::SeqCst);
                                             }
