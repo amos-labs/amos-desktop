@@ -188,9 +188,9 @@ async fn capture_at(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|_| {
-            "Could not start the installed AMOS coding harness. Check its installation."
-        })?;
+        .map_err(
+            |_| "Could not start the installed AMOS coding harness. Check its installation.",
+        )?;
     let stdout = child
         .stdout
         .take()
@@ -221,9 +221,9 @@ async fn capture_at(
         )
     })
     .await
-    .map_err(|_| {
-        "The coding harness took too long to respond. Check local jobs before starting again."
-    })??;
+    .map_err(
+        |_| "The coding harness took too long to respond. Check local jobs before starting again.",
+    )??;
     Ok(HarnessOutput {
         success: result.0.success(),
         stdout: result.1,
@@ -376,14 +376,16 @@ mod tests {
     #[test]
     fn rejects_unknown_provider_and_relative_repository() {
         for (provider, repo) in [("other", "/tmp"), ("amos-local", "repo")] {
-            assert!(start_args(StartRequest {
-                repo: repo.into(),
-                provider: provider.into(),
-                task: "Fix it".into(),
-                share_patch: true,
-                check: None
-            })
-            .is_err());
+            assert!(
+                start_args(StartRequest {
+                    repo: repo.into(),
+                    provider: provider.into(),
+                    task: "Fix it".into(),
+                    share_patch: true,
+                    check: None
+                })
+                .is_err()
+            );
         }
     }
 
@@ -439,11 +441,100 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn review_opens_the_linked_staging_decision_only() {
+        let id = uuid::Uuid::new_v4();
+        let parse = |url: String| {
+            review_destination(
+                &serde_json::to_vec(&serde_json::json!({"url":url})).unwrap(),
+                &id.simple().to_string(),
+            )
+        };
+        let url = format!("https://staging.example/worker-decisions/{id}");
+        assert_eq!(parse(url.clone()).unwrap().as_str(), url);
+        assert!(parse(format!("http://127.0.0.1:8080/worker-decisions/{id}")).is_ok());
+        assert!(parse(format!("http://staging.example/worker-decisions/{id}")).is_err());
+        assert!(parse(format!("{url}?token=x")).is_err());
+        assert!(
+            parse(format!(
+                "https://staging.example/worker-decisions/{}",
+                uuid::Uuid::new_v4()
+            ))
+            .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn rejects_excess_output_without_reading_it_all() {
         assert!(bounded_output(&b"too much"[..], 3).await.is_err());
         assert_eq!(bounded_output(&b"ok"[..], 3).await.unwrap(), b"ok");
     }
+}
+
+fn valid_decision(owner: &str, job: &str, action: &str) -> bool {
+    valid_id(job)
+        && action.len() == 32
+        && action.bytes().all(|c| c.is_ascii_hexdigit())
+        && !owner.is_empty()
+        && owner.len() <= 64
+        && owner
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+}
+
+fn review_destination(raw: &[u8], action: &str) -> Result<reqwest::Url, String> {
+    #[derive(Deserialize)]
+    struct Review {
+        url: String,
+    }
+    let message = "The harness returned an invalid decision review destination.";
+    let review: Review = serde_json::from_slice(raw).map_err(|_| message)?;
+    let url = reqwest::Url::parse(&review.url).map_err(|_| message)?;
+    let id = uuid::Uuid::parse_str(action).map_err(|_| message)?;
+    let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if !(url.scheme() == "https" || (url.scheme() == "http" && loopback && url.port().is_some()))
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != format!("/worker-decisions/{id}")
+    {
+        return Err(message.into());
+    }
+    Ok(url)
+}
+
+#[tauri::command]
+pub async fn coding_open_decision(
+    app: tauri::AppHandle,
+    owner: String,
+    job: String,
+    action: String,
+) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    if !valid_decision(&owner, &job, &action) {
+        return Err("Select a current worker decision.".into());
+    }
+    let raw = run(
+        vec![
+            "coding".into(),
+            "review-decision".into(),
+            "--owner".into(),
+            owner,
+            "--job".into(),
+            job,
+            "--action".into(),
+            action.clone(),
+        ],
+        None,
+        15,
+    )
+    .await?;
+    let url = review_destination(&raw, &action)?;
+    app.opener()
+        .open_url(url.as_str(), None::<&str>)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -453,16 +544,7 @@ pub async fn coding_decide(
     action: String,
     choice: String,
 ) -> Result<(), String> {
-    if !valid_id(&job)
-        || action.len() != 32
-        || !action.bytes().all(|c| c.is_ascii_hexdigit())
-        || owner.is_empty()
-        || owner.len() > 64
-        || !owner
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
-        || !matches!(choice.as_str(), "approve" | "decline")
-    {
+    if !valid_decision(&owner, &job, &action) || !matches!(choice.as_str(), "approve" | "decline") {
         return Err("Select a current worker decision.".into());
     }
     run(

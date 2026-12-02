@@ -76,11 +76,16 @@ try {
       if (cmd === "coding_inbox") {
         const answer = sessionStorage.getItem("answer");
         const snapshot = answer ? { questions: [], answers: [{ ...question, answer }] } : { questions: [question], answers: [] };
+        snapshot.decisions = [{owner: question.owner, job: question.job, action: "a".repeat(32), shared: true, status:"pending", summary:"Fixture"}];
         if (window.holdRefresh) {
           window.holdRefresh = false;
           return new Promise(resolve => { window.finishRefresh = () => resolve(snapshot); });
         }
         return snapshot;
+      }
+      if (cmd === "coding_open_decision") {
+        window.reviewClick = args;
+        return;
       }
       if (cmd === "coding_answer") {
         window.calls++;
@@ -99,7 +104,11 @@ try {
     await evaluate("button('Coding').click()");
   }
   await openCoding();
-  await waitFor(() => evaluate("!!document.querySelector('.worker-question')"));
+  await waitFor(() => evaluate("!!button('Review decision')"));
+  await evaluate("button('Review decision').click()");
+  assert.deepEqual(await evaluate("window.reviewClick"), {owner: question.owner, job: question.job, action: "a".repeat(32)});
+
+  await waitFor(() => evaluate("!!document.querySelector('form.worker-question')"));
   assert.ok(await evaluate("document.body.textContent.includes('All workers on this assignment')"));
   await evaluate(`const field = document.querySelector(".worker-question textarea");
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(field, "rows");
@@ -111,7 +120,7 @@ try {
   await evaluate("finishAnswer()");
   await waitFor(() => evaluate("document.body.textContent.includes('Recent answers (1)')"));
   await evaluate("finishRefresh()");
-  assert.equal(await evaluate("!!document.querySelector('.worker-question')"), false);
+  assert.equal(await evaluate("!!document.querySelector('form.worker-question')"), false);
   await request("Page.reload", {});
   await openCoding();
   await waitFor(() => evaluate("document.querySelector('.worker-history .coding-summary')?.textContent === 'rows'"));

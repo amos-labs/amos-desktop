@@ -312,6 +312,7 @@ pub fn run() {
             coding::coding_inbox,
             coding::coding_answer,
             coding::coding_decide,
+            coding::coding_open_decision,
             coding_review::coding_review_connection,
             coding_review::coding_review_connect,
             coding_review::coding_review_share

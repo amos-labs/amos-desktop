@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { invoke } from "@tauri-apps/api/core";
 
 type WorkerQuestion = {
@@ -131,8 +130,8 @@ export function WorkerInbox() {
     {inbox?.decisions?.map(d => <div key={d.action} className="worker-question">
       <strong>Worker decision · {d.status.split("_").join(" ")}</strong>
       <p>{d.company || "Personal"} · Job <code>{d.job}</code></p><p>{d.summary}</p>
-      {["awaiting_decision", "pending"].includes(d.status) && (d.shared && /^[a-f0-9]{32}$/.test(d.action)
-        ? <button onClick={() => void openUrl("https://app.amoslabs.com/worker-decisions/" + d.action)
+      {["awaiting_decision", "pending"].includes(d.status) && (d.shared
+        ? <button onClick={() => void invoke("coding_open_decision", {owner: d.owner, job: d.job, action: d.action})
             .catch(failure => setError(String(failure)))}>Review decision</button>
         : <div><button disabled={!!submitting} onClick={() => void decide(d, "approve")}>Approve isolated database</button>
             <button disabled={!!submitting} onClick={() => void decide(d, "decline")}>Decline</button></div>)}
