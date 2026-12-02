@@ -221,16 +221,21 @@ async fn capture_at(
         )
     })
     .await
-    .map_err(
-        |_| "The coding harness took too long to respond. Check local jobs before starting again.",
-    )??;
+    .map_err(|_| {
+        "The coding harness took too long to respond. Check local jobs before starting again."
+    })??;
     Ok(HarnessOutput {
         success: result.0.success(),
         stdout: result.1,
     })
 }
 
-async fn run_at(executable: &Path, args: Vec<String>, input: Option<String>, seconds: u64) -> Result<Vec<u8>, String> {
+async fn run_at(
+    executable: &Path,
+    args: Vec<String>,
+    input: Option<String>,
+    seconds: u64,
+) -> Result<Vec<u8>, String> {
     let result = capture_at(executable, args, input, seconds).await?;
     if !result.success {
         // Raw subprocess errors can contain provider secrets or source text.
@@ -442,12 +447,40 @@ mod tests {
 }
 
 #[tauri::command]
-pub async fn coding_decide(owner:String,job:String,action:String,choice:String)->Result<(),String> {
-    if !valid_id(&job) || action.len()!=32 || !action.bytes().all(|c| c.is_ascii_hexdigit())
-        || owner.is_empty() || owner.len()>64 || !owner.bytes().all(|c|c.is_ascii_alphanumeric() || matches!(c,b'-'|b'_'|b'.'))
-        || !matches!(choice.as_str(),"approve"|"decline"){
+pub async fn coding_decide(
+    owner: String,
+    job: String,
+    action: String,
+    choice: String,
+) -> Result<(), String> {
+    if !valid_id(&job)
+        || action.len() != 32
+        || !action.bytes().all(|c| c.is_ascii_hexdigit())
+        || owner.is_empty()
+        || owner.len() > 64
+        || !owner
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+        || !matches!(choice.as_str(), "approve" | "decline")
+    {
         return Err("Select a current worker decision.".into());
     }
-    run(vec!["coding".into(),"decide".into(),"--owner".into(),owner,"--job".into(),job,"--action".into(),action,"--choice".into(),choice],None,15).await?;
+    run(
+        vec![
+            "coding".into(),
+            "decide".into(),
+            "--owner".into(),
+            owner,
+            "--job".into(),
+            job,
+            "--action".into(),
+            action,
+            "--choice".into(),
+            choice,
+        ],
+        None,
+        15,
+    )
+    .await?;
     Ok(())
 }
