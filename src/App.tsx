@@ -62,6 +62,7 @@ export default function App() {
   const clipQueue = useRef(Promise.resolve());
   const queuedClips = useRef(0);
   const wakeUntil = useRef(0);
+  const startedAfterCue = useRef(false);
   const [transcribing, setTranscribing] = useState(false);
   const [connection, setConnection] = useState("idle");
   const [items, setItems] = useState<Item[]>([]);
@@ -303,7 +304,10 @@ export default function App() {
     const session = activeSession.current;
     const epoch = micEpoch.current;
     const onlyAddressed = addressedRef.current;
-    const captured = performance.now();
+    // Claim the follow-up when speech begins. ASR and a long sentence can
+    // both finish after the cue window has elapsed.
+    const followUp = startedAfterCue.current;
+    if (followUp) wakeUntil.current = 0;
     if (queuedClips.current >= 3) {
       setError("Voice input is catching up. Please repeat that last phrase.");
       return;
@@ -323,8 +327,7 @@ export default function App() {
           if (!onlyAddressed) add({ kind: "note", key: crypto.randomUUID(), text: "I didn’t catch that. Try again." });
           return;
         }
-        const action = speechAction(out.text, onlyAddressed && captured > wakeUntil.current);
-        wakeUntil.current = 0;
+        const action = speechAction(out.text, onlyAddressed && !followUp);
         switch (action.kind) {
           case "ignore": return;
           case "wake":
@@ -367,7 +370,10 @@ export default function App() {
   useEffect(() => {
     listener.current = new Listener({
       requestPermission: () => invoke("request_microphone"),
-      onSpeechStart: () => { if (!addressedRef.current) void interruptPlayback(); },
+      onSpeechStart: () => {
+        startedAfterCue.current = performance.now() < wakeUntil.current;
+        if (!addressedRef.current) void interruptPlayback();
+      },
       onClip: (pcm) => void sendSpoken(pcm),
       onState: (state) => {
         setListenState(state);
@@ -581,7 +587,7 @@ export default function App() {
         {shared && replying && <p className="meta">AMOS is replying…</p>}
         {items.length === 0 && !shared && (
           <div className="empty">
-            <p>{live ? "Press Talk and speak, or type below." : busy ? "Connecting…" : "Not connected."}</p>
+            <p>{live ? listenState === "off" ? "Press Talk and speak, or type below." : "You can also type below." : busy ? "Connecting…" : "Not connected."}</p>
             {!live && !busy && <button onClick={() => void startConversation()}>Try again</button>}
           </div>
         )}
@@ -684,7 +690,7 @@ export default function App() {
           <p>{listenState === "off" ? "Start Talk to use your microphone." : "AMOS transcribes detected speech while Talk is on. Say “AMOS, stop listening” to end."}</p>
         </div>
         <label><input type="checkbox" checked={addressed} onChange={e => {
-          const next = e.target.checked; micEpoch.current++; setTranscribing(false);
+          const next = e.target.checked; micEpoch.current++; wakeUntil.current = 0; startedAfterCue.current = false; setTranscribing(false);
           setAddressed(next); localStorage.setItem("amos.desktop.addressed", String(next));
         }} /> Only answer “Hey AMOS”</label>
       </section>

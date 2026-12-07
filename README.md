@@ -43,6 +43,8 @@ The current client requires the AMOS companion API for sign-in, speech and conve
 
 Choose **Talk to AMOS** and sign in if prompted. Leave the app open while using other applications. The microphone indicator shows when listening starts. AMOS transcribes detected speech on the hosted service. With **Only answer “Hey AMOS”** enabled, unaddressed transcripts are discarded before reaching the assistant. Say “Hey AMOS, what’s next?” or say “Hey AMOS,” wait for the tone, then speak. Turn the checkbox off for a continuous conversation. **Stop listening** or “AMOS, stop listening” closes the microphone.
 
+On Omarchy, WebKit uses the GStreamer audio plugins to open the microphone and play replies. If AMOS cannot find a device that works in other apps, install them with `omarchy pkg add gst-plugins-base gst-plugins-good` and reopen AMOS.
+
 Choose Ryan, Bella or George in the conversation toolbar, or say “AMOS, switch to Bella.” The selected voice is remembered on this desktop and restored on reconnect. “AMOS, open coding” opens the local workspace. “AMOS, draft a coding task: review the sign-in form” fills in the task for you to review before starting the job.
 
 ## Continue from Omarchy to terminal to Mac

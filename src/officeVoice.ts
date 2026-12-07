@@ -7,7 +7,7 @@ type SpeechAction =
 
 export function speechAction(transcript: string, addressedOnly: boolean): SpeechAction {
   const words = transcript.trim();
-  const address = /^(?:hey[,\s]+)?amos\b[\s,.:!—-]*/i.exec(words);
+  const address = /^(?:hey[,\s]+)?amos\b[\s,.:!?—-]*/i.exec(words);
   if (addressedOnly && !address) return { kind: "ignore" };
   const text = words.slice(address?.[0].length ?? 0).trim();
   if (!text) return { kind: address ? "wake" : "ignore" };
