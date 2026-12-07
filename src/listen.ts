@@ -67,6 +67,7 @@ function join(blocks: Float32Array[]): Float32Array {
 
 type GateEvents = {
   start: () => void;
+  end: () => void;
   clip: (samples: Float32Array) => void;
   strict: () => boolean;
 };
@@ -128,7 +129,7 @@ export class SpeechGate {
     if (this.quietMs >= END_MS || this.clipMs >= MAX_CLIP_MS) this.finish();
   }
 
-  /** End the utterance now (also used when listening is turned off). */
+  /** End the utterance when silence or the duration limit is reached. */
   finish(): void {
     if (!this.speaking) return;
     const samples = join(this.clip);
@@ -139,6 +140,7 @@ export class SpeechGate {
     this.loudMs = 0;
     this.quietMs = 0;
     this.speechMs = 0;
+    this.events.end();
     if (enough) this.events.clip(samples);
   }
 }
@@ -204,10 +206,8 @@ export class Listener {
         this.options.onState("hearing");
         this.options.onSpeechStart();
       },
-      clip: (samples) => {
-        this.options.onState("listening");
-        this.options.onClip(toPcm24k(samples, context.sampleRate));
-      },
+      end: () => this.options.onState("listening"),
+      clip: (samples) => this.options.onClip(toPcm24k(samples, context.sampleRate)),
       strict: this.options.amosSpeaking,
     });
     let blocks = 0;

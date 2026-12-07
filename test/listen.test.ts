@@ -14,9 +14,10 @@ function tone(level: number): Float32Array {
 function run(plan: Array<[number, number]>, strict = false) {
   const clips: Float32Array[] = [];
   let starts = 0;
-  const gate = new SpeechGate(RATE, { start: () => starts++, clip: (c) => clips.push(c), strict: () => strict });
+  let ends = 0;
+  const gate = new SpeechGate(RATE, { start: () => starts++, end: () => ends++, clip: (c) => clips.push(c), strict: () => strict });
   for (const [level, ms] of plan) for (let t = 0; t < ms; t += 10) gate.feed(tone(level));
-  return { clips, starts };
+  return { clips, starts, ends };
 }
 
 test("speech between quiet stretches becomes one clip with a lead-in", () => {
@@ -29,8 +30,9 @@ test("speech between quiet stretches becomes one clip with a lead-in", () => {
 });
 
 test("a click or cough is not sent", () => {
-  const { clips, starts } = run([[0.001, 1000], [0.3, 200], [0.001, 1500]]);
+  const { clips, starts, ends } = run([[0.001, 1000], [0.3, 200], [0.001, 1500]]);
   assert.equal(starts, 1, "it does stop AMOS, as any sound would");
+  assert.equal(ends, 1, "a short sound returns the indicator to listening");
   assert.equal(clips.length, 0);
 });
 

@@ -5,6 +5,7 @@ import { VoicePlayer } from "../src/voice.ts";
 
 test("only addressed office speech becomes a message, and a name alone opens the next turn", () => {
   assert.deepEqual(speechAction("Send the report to Morgan", true), { kind: "ignore" });
+  assert.deepEqual(speechAction("Hey AMOS?", true), { kind: "wake" });
   assert.deepEqual(speechAction("Hey, AMOS!", true), { kind: "wake" });
   assert.deepEqual(speechAction("Hey, AMOS, what's on my schedule?", true), { kind: "message", text: "what's on my schedule?" });
   assert.deepEqual(speechAction("What's next?", false), { kind: "message", text: "What's next?" });
