@@ -8,9 +8,10 @@
 //     `onClip` as 24 kHz mono signed-16 PCM.
 // Nothing is recorded between utterances.
 
-export type ListenState = "off" | "listening" | "hearing";
+export type ListenState = "opening" | "off" | "listening" | "hearing";
 
 export type ListenerOptions = {
+  requestPermission: () => Promise<void>;
   onSpeechStart: () => void;
   onClip: (pcm: Uint8Array) => void;
   onState: (state: ListenState) => void;
@@ -146,7 +147,7 @@ export class Listener {
   private context: AudioContext | null = null;
   private stream: MediaStream | null = null;
   private node: AudioWorkletNode | null = null;
-  private gate: SpeechGate | null = null;
+  private attempt = 0;
   private options: ListenerOptions;
 
   constructor(options: ListenerOptions) {
@@ -154,44 +155,48 @@ export class Listener {
   }
 
   get on(): boolean {
-    return this.stream !== null;
+    return this.context !== null;
   }
 
   /** Call straight from the click: the audio is created before any wait, so
    * the browser counts it as started by the person and lets it run. */
   async start(): Promise<void> {
-    if (this.stream) return;
+    if (this.on) return;
+    const attempt = ++this.attempt;
     const log = this.options.log ?? (() => undefined);
     const context = new AudioContext();
-    const resumed = context.resume();
-    log(`mic: secure=${window.isSecureContext} mediaDevices=${!!navigator.mediaDevices} context=${context.state} rate=${context.sampleRate}`);
-    if (!navigator.mediaDevices?.getUserMedia) {
-      void context.close();
-      throw new Error("this window cannot use the microphone (no mediaDevices)");
-    }
-    let stream: MediaStream;
+    this.context = context;
+    this.options.onState("opening");
+    const resumed = context.resume().catch(() => undefined);
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
+      if (!navigator.mediaDevices?.getUserMedia) throw Error("Microphone capture is unavailable in this window.");
+      await this.options.requestPermission();
+      if (attempt !== this.attempt) return;
+      const stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
       });
-    } catch (error) {
-      void context.close();
-      log(`mic: getUserMedia failed ${String(error)}`);
-      throw error;
-    }
-    const track = stream.getAudioTracks()[0];
-    log(`mic: track=${track?.label ?? "none"} state=${track?.readyState} muted=${track?.muted}`);
-    await resumed.catch(() => undefined);
-    try {
+      if (attempt !== this.attempt) { stream.getTracks().forEach(track => track.stop()); return; }
+      this.stream = stream;
+      const track = stream.getAudioTracks()[0];
+      if (!track) throw Error("No microphone input was found.");
+      track.onended = () => {
+        if (attempt !== this.attempt) return;
+        this.stop();
+        this.options.onProblem?.("The microphone disconnected. Select an input and start listening again.");
+      };
+      await resumed;
+      if (attempt !== this.attempt) return;
       await context.audioWorklet.addModule("/mic-worklet.js");
+      if (attempt !== this.attempt) return;
+      this.capture(context, stream, log);
     } catch (error) {
-      log(`mic: worklet failed ${String(error)}`);
-      stream.getTracks().forEach((t) => t.stop());
-      void context.close();
+      if (attempt !== this.attempt) return;
+      this.stop();
       throw error;
     }
-    if (context.state !== "running") await context.resume().catch(() => undefined);
-    log(`mic: context=${context.state}`);
+  }
+
+  private capture(context: AudioContext, stream: MediaStream, log: (line: string) => void): void {
     const source = context.createMediaStreamSource(stream);
     const node = new AudioWorkletNode(context, "mic-tap");
     const gate = new SpeechGate(context.sampleRate, {
@@ -209,6 +214,7 @@ export class Listener {
     let peak = 0;
     let lastLevel = 0;
     node.port.onmessage = (event: MessageEvent<Float32Array>) => {
+      if (this.node !== node) return;
       blocks++;
       const level = rms(event.data);
       peak = Math.max(peak, level);
@@ -233,19 +239,17 @@ export class Listener {
     this.context = context;
     this.stream = stream;
     this.node = node;
-    this.gate = gate;
     this.options.onState("listening");
   }
 
   stop(): void {
-    this.gate?.finish();
+    this.attempt++;
     this.node?.disconnect();
     this.stream?.getTracks().forEach((track) => track.stop());
     void this.context?.close();
     this.context = null;
     this.stream = null;
     this.node = null;
-    this.gate = null;
     this.options.onState("off");
   }
 }

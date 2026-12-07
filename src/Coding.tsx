@@ -11,9 +11,10 @@ type Review = {
   review_state?: string;
 };
 
-export function Coding({ onBack }: { onBack: () => void }) {
+export function Coding({ onBack, initialTask, onTaskChange }: { onBack: () => void; initialTask: string; onTaskChange: (text: string) => void }) {
   const [repo, setRepo] = useState("");
-  const [task, setTask] = useState("");
+  const task = initialTask;
+  const setTask = onTaskChange;
   const [provider, setProvider] = useState("amos-local");
   const [sharePatch, setSharePatch] = useState(false);
   const [check, setCheck] = useState("");

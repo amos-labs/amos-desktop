@@ -13,6 +13,7 @@
     "windows": [
       {
         "title": "AMOS",
+        "backgroundThrottling": "disabled",
         "width": 980,
         "height": 760,
         "minWidth": 560,

@@ -39,6 +39,12 @@ npm run tauri build          # AMOS.app / .dmg on a Mac, .msi / setup.exe on Win
 
 The current client requires the AMOS companion API for sign-in, speech and conversation. A standalone OpenAI-compatible model endpoint does not implement that API. The Mac and Omarchy clients can continue a shared conversation when the platform supplies the Continuity endpoints.
 
+## Hands-free in the office
+
+Choose **Talk to AMOS** and sign in if prompted. Leave the app open while using other applications. The microphone indicator shows when listening starts. AMOS transcribes detected speech on the hosted service. With **Only answer “Hey AMOS”** enabled, unaddressed transcripts are discarded before reaching the assistant. Say “Hey AMOS, what’s next?” or say “Hey AMOS,” wait for the tone, then speak. Turn the checkbox off for a continuous conversation. **Stop listening** or “AMOS, stop listening” closes the microphone.
+
+Choose Ryan, Bella or George in the conversation toolbar, or say “AMOS, switch to Bella.” The selected voice is remembered on this desktop and restored on reconnect. “AMOS, open coding” opens the local workspace. “AMOS, draft a coding task: review the sign-in form” fills in the task for you to review before starting the job.
+
 ## Continue from Omarchy to terminal to Mac
 
 Open the AMOS bar widget on Omarchy and choose **Continue in terminal**. In the terminal, use `/continuity connect` for production (or `/continuity connect <staging-origin>`) and `/continuity company`. Use `/continuity personal` for the personal stream. On the Mac, launch AMOS Desktop, choose the matching conversation, and sign in as the same operator in the same company and environment. A staging app started with `AMOS_BASE_URL` keeps its credentials separate from production.

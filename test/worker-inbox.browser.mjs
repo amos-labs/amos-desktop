@@ -15,7 +15,7 @@ const question = { owner: "pilot", job: "012345abcdef", question: "q1", text: "W
 const server = createServer(async (req, res) => {
   try {
     const name = req.url === "/" ? "index.html" : req.url.slice(1);
-    if (!/^(index\.html|assets\/[\w.-]+)$/.test(name)) { res.writeHead(404).end(); return; }
+    if (!/^(index\.html|mic-worklet\.js|assets\/[\w.-]+)$/.test(name)) { res.writeHead(404).end(); return; }
     res.setHeader("Content-Type", name.endsWith(".css") ? "text/css" : name.endsWith(".js") ? "text/javascript" : "text/html");
     res.end(await readFile(new URL(name, dist)));
   } catch { res.writeHead(404).end(); }
@@ -23,7 +23,7 @@ const server = createServer(async (req, res) => {
 server.listen(0, "127.0.0.1");
 await once(server, "listening");
 const profile = await mkdtemp(path.join(tmpdir(), "amos-webview-"));
-const chrome = spawn("chromium", ["--headless", "--disable-gpu", "--remote-debugging-port=0",
+const chrome = spawn("chromium", ["--headless", "--disable-gpu", "--autoplay-policy=no-user-gesture-required", "--remote-debugging-port=0",
   "--user-data-dir=" + profile, "about:blank"], { stdio: "ignore" });
 const exited = once(chrome, "exit");
 let ws;
@@ -72,9 +72,37 @@ try {
   await request("Page.addScriptToEvaluateOnNewDocument", { source: `
     const question = ${JSON.stringify(question)};
     window.calls = 0;
-    window.__TAURI_INTERNALS__ = { transformCallback: () => 1, invoke: async (cmd, args) => {
+    const callbacks = [];
+    const events = new Map();
+    window.voiceEvents = [];
+    window.emit = (event, payload) => callbacks[events.get(event)]?.({event, payload});
+    navigator.mediaDevices.getUserMedia = async () => {
+      const context = new AudioContext();
+      await context.resume();
+      const input = context.createMediaStreamDestination();
+      window.say = words => {
+        window.words = words;
+        const tone = context.createOscillator();
+        tone.connect(input); tone.start(); tone.stop(context.currentTime + .55);
+      };
+      window.micStream = input.stream;
+      return input.stream;
+    };
+    window.__TAURI_INTERNALS__ = { transformCallback: cb => callbacks.push(cb) - 1, invoke: async (cmd, args, options) => {
+      if (cmd === "plugin:event|listen") { events.set(args.event, args.handler); return args.handler; }
+      if (cmd === "send_event") { window.voiceEvents.push(args); return; }
+      if (cmd === "transcribe_clip") {
+        if (args.byteLength < 16000 || options.headers["x-amos-session"] !== "office") throw Error("Invalid microphone clip or session");
+        window.clipCount = (window.clipCount || 0) + 1;
+        return {heard:true,text:window.words};
+      }
       if (cmd === "auth_status") return {signed_in:true};
       if (cmd === "start_conversation") {
+        if (!args.shared) {
+          window.openVoice = args.voice;
+          setTimeout(() => window.emit("amos-connection", {session_id:"office", state:"open"}), 20);
+          return {session_id:"office"};
+        }
         if (args.shared !== "company") throw Error("wrong stream");
         return {session_id:"session",tenant_id:"test-company",continuity_id:"shared"};
       }
@@ -121,6 +149,21 @@ try {
     await waitFor(() => evaluate("typeof button !== 'undefined' && !!button('Coding')"));
     await evaluate("button('Coding').click()");
   }
+  await waitFor(() => evaluate("!!window.button && !!button('Talk to AMOS')"));
+  await evaluate("button('Talk to AMOS').click()");
+  await waitFor(() => evaluate("!!window.say && !!button('Stop listening') && document.body.textContent.includes('Listening for')"));
+  assert.equal(await evaluate("openVoice"), "Ryan");
+  await evaluate("say('this is a conversation with a colleague')");
+  await waitFor(() => evaluate("window.clipCount === 1"));
+  assert.equal(await evaluate("voiceEvents.some(e=>e.kind==='message.send')"),false);
+  await evaluate("say('Hey AMOS, what is next?')");
+  await waitFor(() => evaluate("voiceEvents.some(e=>e.kind==='message.send' && e.payload.text==='what is next?')"));
+  await evaluate("say('Amos, switch to Bella')");
+  await waitFor(() => evaluate(`document.querySelector('[aria-label="Assistant voice"]').value === 'af_bella'`));
+  await evaluate("say('Amos, stop listening')");
+  await waitFor(() => evaluate("micStream.getTracks().every(t=>t.readyState==='ended') && !!button('Talk')"));
+  await evaluate("button('Home').click();");
+  console.log("Hands-free audio used real capture blocks, ignored unaddressed speech, sent an addressed turn, selected Bella and stopped the microphone.");
   await openCoding();
   await waitFor(() => evaluate("!!button('Review decision')"));
   await evaluate("button('Review decision').click()");
