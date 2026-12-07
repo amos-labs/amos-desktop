@@ -28,6 +28,7 @@ fn base_url() -> String {
 #[derive(Default)]
 struct AppState {
     conversation: Mutex<Option<conversation::Conversation>>,
+    microphone_request: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 async fn bearer() -> Result<String, String> {
@@ -100,6 +101,7 @@ async fn start_conversation(
     state: State<'_, AppState>,
     model: String,
     speak: bool,
+    voice: Option<conversation::Voice>,
     shared: Option<String>,
     clear_after: Option<i64>,
     expected_conversation: Option<String>,
@@ -130,12 +132,17 @@ async fn start_conversation(
     let create = http
         .post(format!("{base}/api/v1/companion/sessions"))
         .bearer_auth(&token);
-    let create = match &scope {
-        Some(s) => s
-            .pin(create)
-            .json(&s.session_body(&model, clear_after.unwrap_or(0).max(0))),
-        None => create.json(&json!({"mode":"conversation","model":model})),
+    let voice = voice.unwrap_or_default();
+    let mut body = match &scope {
+        Some(s) => s.session_body(&model, clear_after.unwrap_or(0).max(0)),
+        None => json!({"mode":"conversation","model":model}),
     };
+    body["voice"] = json!(voice);
+    let create = match &scope {
+        Some(s) => s.pin(create),
+        None => create,
+    }
+    .json(&body);
     let mut created = reply(create.send().await.map_err(unreachable_error)?).await?;
     let session_id = created["session_id"]
         .as_str()
@@ -145,7 +152,9 @@ async fn start_conversation(
         created["continuity_id"] = json!(s.conversation);
         created["tenant_id"] = json!(s.tenant);
     }
-    *current = Some(conversation::open(app, base, session_id, speak, scope));
+    *current = Some(conversation::open(
+        app, base, session_id, speak, voice, scope,
+    ));
     Ok(created)
 }
 
@@ -154,12 +163,14 @@ async fn send_event(
     state: State<'_, AppState>,
     kind: String,
     payload: Value,
+    expected_session: Option<String>,
 ) -> Result<(), String> {
     let current = state.conversation.lock().await;
-    current
-        .as_ref()
-        .ok_or("no conversation is open")?
-        .send(&kind, payload)
+    let session = current.as_ref().ok_or("no conversation is open")?;
+    if expected_session.is_some_and(|id| id != session.session_id) {
+        return Err("The conversation changed".into());
+    }
+    session.send(&kind, payload)
 }
 
 async fn session_request(
@@ -286,9 +297,9 @@ async fn attach_file(state: State<'_, AppState>, path: String) -> Result<Value, 
 }
 
 /// The person spoke: send one clip (24 kHz mono signed-16 PCM, as the raw
-/// invoke body) to be heard and answered. Returns what AMOS heard.
+/// invoke body) for transcription. Desktop decides whether to submit the words.
 #[tauri::command]
-async fn send_spoken(
+async fn transcribe_clip(
     state: State<'_, AppState>,
     request: tauri::ipc::Request<'_>,
 ) -> Result<Value, String> {
@@ -296,11 +307,23 @@ async fn send_spoken(
         return Err("the clip must be sent as raw bytes".into());
     };
     let pcm = pcm.clone();
-    let (session, scope) = session_request(&state).await?;
+    let (session, scope) = {
+        let current = state.conversation.lock().await;
+        let c = current.as_ref().ok_or("no conversation is open")?;
+        if request
+            .headers()
+            .get("x-amos-session")
+            .and_then(|id| id.to_str().ok())
+            != Some(c.session_id.as_str())
+        {
+            return Err("The conversation changed".into());
+        }
+        (c.session_id.clone(), c.scope.clone())
+    };
     reply(
         scoped_bearer(
             reqwest::Client::new().post(format!(
-                "{}/api/v1/companion/sessions/{session}/spoken",
+                "{}/api/v1/companion/sessions/{session}/dictation",
                 base_url()
             )),
             scope,
@@ -413,9 +436,30 @@ async fn decide_approval(
     Ok(result)
 }
 
+/// WebKitGTK otherwise denies getUserMedia by default. Arm a single audio
+/// permission request when the user starts listening in the main window.
+#[tauri::command]
+fn request_microphone(state: State<'_, AppState>) {
+    *state.microphone_request.lock().unwrap() = Some(std::time::Instant::now());
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "linux")]
+    let builder = builder.on_permission_request(|webview, kind| {
+        use tauri::webview::{PermissionKind, PermissionResponse};
+        if webview.label() == "main" && matches!(kind, PermissionKind::Microphone) {
+            let state = webview.state::<AppState>();
+            let armed = state.microphone_request.lock().unwrap().take();
+            if armed.is_some_and(|time| time.elapsed().as_secs() < 20) {
+                return PermissionResponse::Allow;
+            }
+            return PermissionResponse::Deny;
+        }
+        PermissionResponse::Default
+    });
+    builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -435,7 +479,8 @@ pub fn run() {
             forget_shared_message,
             send_event,
             attach_file,
-            send_spoken,
+            transcribe_clip,
+            request_microphone,
             log_line,
             download_file,
             decide_approval,

@@ -17,15 +17,54 @@ use tokio::sync::{Mutex, mpsc};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub enum Voice {
+    #[default]
+    Ryan,
+    #[serde(rename = "af_bella")]
+    Bella,
+    #[serde(rename = "bm_george")]
+    George,
+}
+
+#[derive(Clone, Copy)]
+struct Speech {
+    voice: Voice,
+    speak: bool,
+}
+
+impl Speech {
+    fn handshake(self, last_seq: i64) -> Value {
+        json!({"schema_version": 1, "type": if last_seq == 0 { "session.start" } else { "session.resume" },
+               "payload": {"last_server_seq": last_seq, "voice": self.voice, "speak": self.speak}})
+    }
+}
+
 pub struct Conversation {
     pub session_id: String,
     pub scope: Option<crate::continuity::Scope>,
+    speech: tokio::sync::watch::Sender<Speech>,
     outbox: mpsc::UnboundedSender<String>,
     stop: tokio::sync::watch::Sender<bool>,
 }
 
 impl Conversation {
     pub fn send(&self, kind: &str, payload: Value) -> Result<(), String> {
+        if kind == "voice.set" {
+            let voice = payload
+                .get("voice")
+                .map(|v| serde_json::from_value::<Voice>(v.clone()))
+                .transpose()
+                .map_err(|_| "Unknown assistant voice".to_string())?;
+            self.speech.send_modify(|settings| {
+                if let Some(voice) = voice {
+                    settings.voice = voice;
+                }
+                if let Some(speak) = payload["speak"].as_bool() {
+                    settings.speak = speak;
+                }
+            });
+        }
         let event = json!({ "schema_version": 1, "type": kind, "payload": payload });
         self.outbox
             .send(event.to_string())
@@ -69,13 +108,14 @@ pub fn open(
     base: String,
     session_id: String,
     speak: bool,
+    voice: Voice,
     scope: Option<crate::continuity::Scope>,
 ) -> Conversation {
     let (outbox, inbox) = mpsc::unbounded_channel::<String>();
     let (stop, mut stopped) = tokio::sync::watch::channel(false);
     let inbox = Arc::new(Mutex::new(inbox));
     let last_seq = Arc::new(AtomicI64::new(0));
-    let speak = Arc::new(std::sync::atomic::AtomicBool::new(speak));
+    let (speech, preferences) = tokio::sync::watch::channel(Speech { voice, speak });
     let id = session_id.clone();
     let pinned = scope.clone();
     tauri::async_runtime::spawn(async move {
@@ -105,11 +145,9 @@ pub fn open(
                         json!({ "session_id": id, "state": "open" }),
                     );
                     let (mut sink, mut source) = socket.split();
-                    let start = json!({
-                        "schema_version": 1,
-                        "type": if last_seq.load(Ordering::SeqCst) == 0 { "session.start" } else { "session.resume" },
-                        "payload": { "last_server_seq": last_seq.load(Ordering::SeqCst), "speak": speak.load(Ordering::SeqCst) },
-                    });
+                    let start = preferences
+                        .borrow()
+                        .handshake(last_seq.load(Ordering::SeqCst));
                     if sink.send(Message::Text(start.to_string())).await.is_err() {
                         continue;
                     }
@@ -125,11 +163,6 @@ pub fn open(
                             outgoing = guard.recv() => {
                                 drop(guard);
                                 let Some(text) = outgoing else { break };
-                                if let Ok(event) = serde_json::from_str::<Value>(&text)
-                                    && event["type"] == "voice.set"
-                                        && let Some(on) = event["payload"]["speak"].as_bool() {
-                                            speak.store(on, Ordering::SeqCst);
-                                        }
                                 if sink.send(Message::Text(text)).await.is_err() { break; }
                             }
                             incoming = source.next() => {
@@ -189,6 +222,7 @@ pub fn open(
     });
     Conversation {
         scope,
+        speech,
         session_id,
         outbox,
         stop,
@@ -198,6 +232,45 @@ pub fn open(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_muted_session_restores_its_selected_voice_on_reconnect() {
+        let (speech, _) = tokio::sync::watch::channel(Speech {
+            voice: Voice::Ryan,
+            speak: true,
+        });
+        let (outbox, _inbox) = mpsc::unbounded_channel();
+        let (stop, _) = tokio::sync::watch::channel(false);
+        let session = Conversation {
+            session_id: "test".into(),
+            scope: None,
+            speech,
+            outbox,
+            stop,
+        };
+        assert_eq!(
+            session.speech.borrow().handshake(0)["payload"]["voice"],
+            "Ryan"
+        );
+        session
+            .send("voice.set", json!({"voice":"af_bella"}))
+            .unwrap();
+        session.send("voice.set", json!({"speak":false})).unwrap();
+        session
+            .send("voice.set", json!({"voice":"bm_george"}))
+            .unwrap();
+        assert!(
+            session
+                .send("voice.set", json!({"voice":"unknown"}))
+                .is_err()
+        );
+        let resume = session.speech.borrow().handshake(8);
+        assert_eq!(resume["type"], "session.resume");
+        assert_eq!(
+            resume["payload"],
+            json!({"voice":"bm_george","speak":false,"last_server_seq":8})
+        );
+    }
 
     #[test]
     fn the_socket_address_follows_the_platform_address() {

@@ -5,6 +5,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { Markdown } from "./Markdown";
 import { Coding } from "./Coding";
 import { hostedRestore } from "./hosted";
+import { voices, speechAction, type Voice } from "./officeVoice";
 import { VoicePlayer, type AudioFrame } from "./voice";
 import { Listener, type ListenState } from "./listen";
 import { SharedThread } from "./SharedThread";
@@ -35,6 +36,8 @@ function bytesLabel(bytes: number): string {
   return bytes > 1_000_000 ? `${(bytes / 1_000_000).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1000))} KB`;
 }
 
+const voiceKey = "amos.desktop.voice";
+
 export default function App() {
   // Never restore hosted access from a remembered view or during app startup.
   const [view, setView] = useState<"launch" | "conversation" | "coding">("launch");
@@ -46,6 +49,20 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [model, setModel] = useState<"included" | "frontier">("included");
   const [speak, setSpeak] = useState(true);
+  const [voice, setVoice] = useState<Voice>(() => {
+    const saved = localStorage.getItem(voiceKey);
+    return saved && Object.prototype.hasOwnProperty.call(voices, saved) ? saved as Voice : "Ryan";
+  });
+  const [addressed, setAddressed] = useState(() => localStorage.getItem("amos.desktop.addressed") !== "false");
+  const addressedRef = useRef(addressed);
+  addressedRef.current = addressed;
+  const [codingDraft, setCodingDraft] = useState("");
+  const pendingTalk = useRef(false);
+  const micEpoch = useRef(0);
+  const clipQueue = useRef(Promise.resolve());
+  const queuedClips = useRef(0);
+  const wakeUntil = useRef(0);
+  const [transcribing, setTranscribing] = useState(false);
   const [connection, setConnection] = useState("idle");
   const [items, setItems] = useState<Item[]>([]);
   const [draft, setDraft] = useState("");
@@ -71,6 +88,7 @@ export default function App() {
     }
     activeSession.current = "";
     setReplying(false);
+    micEpoch.current++; pendingTalk.current = false; setTranscribing(false);
     listener.current?.stop(); player.current.stop();
     setShared(null); setDraft(""); setItems([]); setConnection("signed_out"); setSignedIn(false);
     autoStarted.current = false;
@@ -110,6 +128,9 @@ export default function App() {
           break;
         case "response.audio":
           if (speakRef.current && viewRef.current === "conversation") player.current.play(p as AudioFrame);
+          break;
+        case "response.audio.done":
+          if (p.frames === 0 && speakRef.current) add({ kind: "note", key: crypto.randomUUID(), text: "Voice playback was unavailable for this reply." });
           break;
         case "response.interrupted":
           player.current.interrupted(p.generation ?? 0);
@@ -201,6 +222,7 @@ export default function App() {
   }
 
   async function signOut() {
+    micEpoch.current++; pendingTalk.current = false; setTranscribing(false); setCodingDraft("");
     listener.current?.stop();
     await invoke("sign_out");
     setItems([]);
@@ -212,13 +234,14 @@ export default function App() {
     setBusy(true);
     setError(null);
     player.current.unlock();
+    micEpoch.current++; setTranscribing(false);
     try {
       if (activeSession.current) retired.current.add(activeSession.current);
       listener.current?.stop();
-      player.current.stop();
+      player.current.resetSession();
       seen.current = new Set();
       setItems([]); setShared(null); setReplying(false); setConnection("connecting");
-      const session = await invoke<SharedSession>("start_conversation", { model: chosen, speak, shared: stream, clearAfter: clearAfter.current, expectedConversation: shared?.continuity_id });
+      const session = await invoke<SharedSession>("start_conversation", { model: chosen, speak, voice, shared: stream, clearAfter: clearAfter.current, expectedConversation: shared?.continuity_id });
       activeSession.current = session.session_id;
       if (stream) setShared(session);
     } catch (e) {
@@ -245,6 +268,18 @@ export default function App() {
     await startConversation(next);
   }
 
+  const chooseVoice = useCallback(async (next: Voice) => {
+    try {
+      if (activeSession.current) await invoke("send_event", { kind: "voice.set", payload: { voice: next }, expectedSession: activeSession.current });
+      setVoice(next);
+      localStorage.setItem(voiceKey, next);
+      return true;
+    } catch (e) {
+      setError(String(e));
+      return false;
+    }
+  }, []);
+
   async function toggleSpeak() {
     const next = !speak;
     setSpeak(next);
@@ -257,37 +292,82 @@ export default function App() {
   const interruptPlayback = useCallback(async () => {
     if (!player.current.speaking()) return;
     const heard = player.current.heardIndex();
-    player.current.stop();
+    player.current.discardReply();
     await invoke("send_event", {
       kind: "playback.interrupted",
       payload: { response_id: player.current.responseId, through_index: heard },
     }).catch(() => undefined);
   }, []);
 
-  const sendSpoken = useCallback(
-    async (pcm: Uint8Array) => {
-      const key = `spoken-${Date.now()}`;
-      add({ kind: "me", key, text: "…" });
+  const sendSpoken = useCallback((pcm: Uint8Array) => {
+    const session = activeSession.current;
+    const epoch = micEpoch.current;
+    const onlyAddressed = addressedRef.current;
+    const captured = performance.now();
+    if (queuedClips.current >= 3) {
+      setError("Voice input is catching up. Please repeat that last phrase.");
+      return;
+    }
+    queuedClips.current++;
+    const current = () => session && activeSession.current === session && epoch === micEpoch.current;
+    // Process clips in speaking order, including a stop command before the
+    // next clip. Never deliver an old transcript into a new conversation.
+    clipQueue.current = clipQueue.current.then(async () => {
       try {
-        diag(`spoken: sending ${pcm.length} bytes`);
-        const out = await invoke<{ heard: boolean; text?: string; sentence?: string }>("send_spoken", pcm);
-        diag(`spoken: heard=${out.heard} chars=${out.text?.length ?? 0}`);
-        if (out.heard && out.text) {
-          update(key, () => ({ kind: "me", key, text: out.text! }));
-        } else {
-          update(key, () => ({ kind: "note", key, text: out.sentence ?? "I didn't catch that." }));
+        if (!current()) return;
+        setTranscribing(true);
+        const out = await invoke<{ heard: boolean; text?: string }>("transcribe_clip", pcm,
+          { headers: { "x-amos-session": session } });
+        if (!current()) return;
+        if (!out.heard || !out.text) {
+          if (!onlyAddressed) add({ kind: "note", key: crypto.randomUUID(), text: "I didn’t catch that. Try again." });
+          return;
+        }
+        const action = speechAction(out.text, onlyAddressed && captured > wakeUntil.current);
+        wakeUntil.current = 0;
+        switch (action.kind) {
+          case "ignore": return;
+          case "wake":
+            wakeUntil.current = performance.now() + 8000;
+            await interruptPlayback();
+            player.current.cue();
+            return;
+          case "stop":
+            player.current.cue();
+            micEpoch.current++;
+            listener.current?.stop(); player.current.stop(); setTranscribing(false);
+            await invoke("send_event", { kind: "response.cancel", payload: {}, expectedSession: session });
+            return;
+          case "voice":
+            if (await chooseVoice(action.voice)) player.current.cue();
+            return;
+          case "coding":
+          case "codingDraft":
+            micEpoch.current++;
+            listener.current?.stop(); player.current.stop(); setTranscribing(false);
+            if (action.kind === "codingDraft") setCodingDraft(action.text);
+            setView("coding");
+            return;
+          case "message":
+            await invoke("send_event", { kind: "message.send", payload: { text: action.text }, expectedSession: session });
+            if (current()) add({ kind: "me", key: crypto.randomUUID(), text: action.text });
         }
       } catch (e) {
-        diag(`spoken: failed ${String(e)}`);
-        update(key, () => ({ kind: "note", key, text: String(e), error: true }));
+        if (current()) {
+          micEpoch.current++; setTranscribing(false); listener.current?.stop();
+          setError("Voice input stopped: " + String(e));
+        }
+      } finally {
+        queuedClips.current--;
+        if (current()) setTranscribing(false);
       }
-    },
-    [add, update, diag],
-  );
+    });
+  }, [add, chooseVoice, interruptPlayback]);
 
   useEffect(() => {
     listener.current = new Listener({
-      onSpeechStart: () => void interruptPlayback(),
+      requestPermission: () => invoke("request_microphone"),
+      onSpeechStart: () => { if (!addressedRef.current) void interruptPlayback(); },
       onClip: (pcm) => void sendSpoken(pcm),
       onState: (state) => {
         setListenState(state);
@@ -307,9 +387,11 @@ export default function App() {
     const mic = listener.current;
     if (!mic) return;
     if (mic.on) {
+      micEpoch.current++; setTranscribing(false);
       mic.stop();
       return;
     }
+    wakeUntil.current = 0;
     player.current.unlock();
     try {
       await mic.start();
@@ -317,10 +399,24 @@ export default function App() {
       add({
         kind: "note",
         key: `mic-${Date.now()}`,
-        text: `The microphone is not available (${String(e)}). Allow AMOS in System Settings → Privacy & Security → Microphone.`,
+        text: `The microphone is not available (${String(e)}). Check the microphone input and the microphone permission for AMOS.`,
         error: true,
       });
     }
+  }
+
+  useEffect(() => {
+    if (pendingTalk.current && view === "conversation" && connection === "open" && !busy && activeSession.current) {
+      pendingTalk.current = false;
+      if (!listener.current?.on) void toggleMic();
+    }
+  }, [connection, busy, view]);
+
+  function talkFromHome() {
+    pendingTalk.current = true;
+    setSpeak(true);
+    player.current.unlock();
+    void openConversation();
   }
 
   async function sendText(text: string) {
@@ -343,7 +439,7 @@ export default function App() {
   }
 
   async function stopReply() {
-    player.current.stop();
+    player.current.discardReply();
     await invoke("send_event", { kind: "response.cancel", payload: {} });
   }
 
@@ -387,25 +483,27 @@ export default function App() {
   }
 
   function openCoding() {
+    pendingTalk.current = false; micEpoch.current++; setTranscribing(false);
     listener.current?.stop();
     player.current.stop();
     setView("coding");
   }
 
-  if (view === "coding") return <Coding onBack={() => setView("launch")} />;
+  if (view === "coding") return <Coding initialTask={codingDraft} onTaskChange={setCodingDraft} onBack={() => setView("launch")} />;
 
   if (view === "launch") return (
     <main className="center">
-      <div className="welcome">
+      <div className="welcome home-panel">
         <h1>AMOS</h1>
-        <p>Work on a repository or open your hosted assistant.</p>
+        <p>Talk hands-free, continue a conversation, or work on a repository.</p>
         <div className="launch-actions">
-          <button className="primary" onClick={openCoding}>Coding</button>
+          <button className="primary" onClick={talkFromHome}>Talk to AMOS</button>
+          <button onClick={openCoding}>Coding</button>
           <button onClick={() => void openConversation("company")}>Continue company conversation</button>
           <button onClick={() => void openConversation("personal")}>Continue personal conversation</button>
-          <button onClick={() => void openConversation()}>Hosted conversation</button>
+          <button onClick={() => void openConversation()}>Text conversation</button>
         </div>
-        <p className="fine">Coding with Home Qwen needs no AMOS cloud sign-in. Hosted conversation uses your saved AMOS session or asks you to sign in.</p>
+        <p className="fine">Talk sends detected speech to AMOS for transcription until you stop listening. Local coding works without signing in.</p>
       </div>
     </main>
   );
@@ -414,7 +512,7 @@ export default function App() {
     <p>{busy ? "Opening hosted conversation…" : "Hosted conversation could not be opened."}</p>
     {error && <p className="error">{error}</p>}
     {!busy && <button onClick={() => void openConversation(stream)}>Try again</button>}
-    <button onClick={() => setView("launch")}>Home</button>
+    <button onClick={() => { pendingTalk.current = false; setView("launch"); }}>Home</button>
     <button onClick={openCoding}>Coding</button>
   </div></main>;
 
@@ -428,7 +526,7 @@ export default function App() {
             {busy ? "Finish signing in in your browser…" : "Sign in"}
           </button>
           <button onClick={openCoding}>Coding · no cloud sign-in needed</button>
-          <button onClick={() => setView("launch")}>Home</button>
+          <button onClick={() => { pendingTalk.current = false; setView("launch"); }}>Home</button>
           {error && <p className="error">{error}</p>}
           <p className="fine">
             Signing in also sets up this computer to approve steps for you. The approval key stays on this
@@ -446,10 +544,18 @@ export default function App() {
       <header>
         <strong>{stream ? (stream === "company" ? "Company" : "Personal") + (shared ? " · " + shared.tenant_id.slice(0,8) : "") : "AMOS"}</strong>
         <div className="controls">
+          <button onClick={() => {
+            pendingTalk.current = false; micEpoch.current++; listener.current?.stop(); player.current.stop();
+            setTranscribing(false); setView("launch");
+          }}>Home</button>
           <button onClick={openCoding}>Coding</button>
           <label className="switch">
             <input type="checkbox" checked={speak} onChange={toggleSpeak} /> Speak replies
           </label>
+          <select aria-label="Assistant voice" title="Voice for the next reply" value={voice} disabled={busy}
+            onChange={(e) => void chooseVoice(e.target.value as Voice)}>
+            {Object.entries(voices).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+          </select>
           <select
             value={model}
             disabled={busy}
@@ -572,15 +678,25 @@ export default function App() {
         <div ref={bottom} />
       </section>
 
+      <section className="voice-bar" aria-label="Hands-free voice">
+        <div>
+          <strong role="status">{listenState === "opening" ? "Opening microphone…" : listenState === "off" ? "Microphone off" : listenState === "hearing" ? "Hearing you…" : transcribing ? "Transcribing…" : addressed ? "Listening for “Hey AMOS”" : "Listening"}</strong>
+          <p>{listenState === "off" ? "Start Talk to use your microphone." : "AMOS transcribes detected speech while Talk is on. Say “AMOS, stop listening” to end."}</p>
+        </div>
+        <label><input type="checkbox" checked={addressed} onChange={e => {
+          const next = e.target.checked; micEpoch.current++; setTranscribing(false);
+          setAddressed(next); localStorage.setItem("amos.desktop.addressed", String(next));
+        }} /> Only answer “Hey AMOS”</label>
+      </section>
       <footer>
         <button
           className={`mic ${listenState}`}
           onClick={toggleMic}
-          disabled={!live}
+          disabled={!live && listenState === "off"}
           title={listenState === "off" ? "Talk to AMOS hands-free" : "Stop listening"}
           aria-pressed={listenState !== "off"}
         >
-          {listenState === "off" ? "Talk" : listenState === "hearing" ? "Hearing you…" : "Listening"}
+          {listenState === "off" ? "Talk" : "Stop listening"}
           {listenState !== "off" && (
             <span className="level" aria-hidden="true">
               <span style={{ width: `${Math.min(100, Math.round(level * 1200))}%` }} />

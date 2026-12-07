@@ -17,6 +17,7 @@ export class VoicePlayer {
   private playhead = 0;
   private playing: Playing[] = [];
   private generation = 0;
+  private discarded: string | null = null;
   responseId: string | null = null;
 
   private ctx(): AudioContext {
@@ -30,7 +31,7 @@ export class VoicePlayer {
   }
 
   play(frame: AudioFrame): void {
-    if (frame.generation < this.generation) return;
+    if (frame.generation < this.generation || frame.response_id === this.discarded) return;
     if (frame.generation > this.generation) {
       this.stop();
       this.generation = frame.generation;
@@ -84,9 +85,34 @@ export class VoicePlayer {
     this.playhead = 0;
   }
 
+  /** An audible acknowledgement when the microphone hears its name. */
+  cue(): void {
+    const ctx = this.ctx();
+    const tone = ctx.createOscillator();
+    const gain = ctx.createGain();
+    tone.frequency.value = 660;
+    gain.gain.setValueAtTime(0.035, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.09);
+    tone.connect(gain).connect(ctx.destination);
+    tone.start(); tone.stop(ctx.currentTime + 0.09);
+  }
+
+  discardReply(): void {
+    this.discarded = this.responseId;
+    this.stop();
+  }
+
+  resetSession(): void {
+    this.discarded = null;
+    this.stop();
+    this.generation = 0;
+    this.responseId = null;
+  }
+
   /** The server stopped the reply: drop it and anything older. */
   interrupted(generation: number): void {
+    if (generation < this.generation) return;
     this.stop();
-    this.generation = Math.max(this.generation, generation);
+    this.generation = generation;
   }
 }
