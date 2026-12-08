@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Markdown } from "./Markdown";
 import { invoke } from "@tauri-apps/api/core";
 import { catchUp, emptyJournal, visibleMessages, type EventPage, type SharedJob, type SharedSession } from "./shared";
 
@@ -74,7 +75,7 @@ export function SharedThread({session, onRevoked, onCursor}: {
     )}</details>}
     {ready && visibleMessages(journal).map(row => <div className={row.kind === "user" ? "me" : "reply"} key={row.event_id}>
       {row.kind === "user" && row.supersedes && <small>Amends an earlier message</small>}
-      <p>{row.text}</p>
+      {row.kind === "user" ? <p>{row.text}</p> : <Markdown text={row.text ?? ""} />}
       {confirm === row.event_id ? <>
         <span>Forget this message on all linked devices?</span>
         <button disabled={saving} onClick={() => void forget(row.event_id)}>Confirm forget</button>

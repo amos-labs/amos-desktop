@@ -17,6 +17,14 @@ type Playing = { source: AudioBufferSourceNode; index: number; start: number };
 export class VoicePlayer {
   private context: AudioContext | null = null;
   private playhead = 0;
+  private output: AnalyserNode | null = null;
+  private readonly meter = new Float32Array(1024);
+  private sampledAt = -Infinity;
+  private outputPeak = 0;
+  private echoGain = 1;
+  private micPeak = 0;
+  private held: { since: number } | null = null;
+  private lastEndedIndex = -1;
   private echoUntil = 0;
   private loadingTempo?: Promise<void>;
   private makeTempo?: () => SoundTouchNode;
@@ -27,9 +35,81 @@ export class VoicePlayer {
   private discarded: string | null = null;
   responseId: string | null = null;
 
+  private playbackChanged?: (playing: boolean) => void;
+
+  constructor(playbackChanged?: (playing: boolean) => void) {
+    this.playbackChanged = playbackChanged;
+  }
+
   private ctx(): AudioContext {
     if (!this.context) this.context = new AudioContext();
     return this.context;
+  }
+
+  private speakerOutput(): AnalyserNode {
+    if (!this.output) {
+      const ctx = this.ctx();
+      this.output = ctx.createAnalyser();
+      this.output.fftSize = this.meter.length;
+      this.output.connect(ctx.destination);
+    }
+    return this.output;
+  }
+
+  /** Admit a candidate only above the recent speaker envelope. During a
+   * tentative pause the device/room tail is fed to the detector as silence. */
+  micInput(level: number): "pass" | "silence" | "block" {
+    const now = performance.now();
+    if (this.held) {
+      return now - this.held.since < this.echoTail(this.ctx()) * 1000 ? "silence" : "pass";
+    }
+    if (!this.mayEcho()) return "pass";
+    if (!this.speaking() || !this.output) return "block";
+    this.micPeak = Math.max(this.micPeak, level);
+    const elapsed = now - this.sampledAt;
+    if (elapsed >= 8) {
+      this.sampledAt = now;
+      this.output.getFloatTimeDomainData(this.meter);
+      let energy = 0;
+      for (const value of this.meter) energy += value * value;
+      this.outputPeak = Math.max(Math.sqrt(energy / this.meter.length),
+        this.outputPeak * Math.exp(-elapsed / 250));
+      // The webcam may hear only a fraction of the digital output, especially
+      // with native echo cancellation or headphones. Learn that coupling from
+      // ordinary playback. Freeze it on a possible near-end voice.
+      if (this.outputPeak > 0.035 && this.micPeak < this.outputPeak * this.echoGain * 1.6) {
+        const measured = Math.max(0.04, this.micPeak / this.outputPeak);
+        const weight = 1 - Math.exp(-Math.min(elapsed, 32) / (measured > this.echoGain ? 100 : 1200));
+        this.echoGain += (measured - this.echoGain) * weight;
+      }
+      this.micPeak = 0;
+    }
+    return level > Math.max(0.018, this.outputPeak * this.echoGain * 1.6) ? "pass" : "silence";
+  }
+
+  resetMicrophone(): void {
+    this.releaseSpeech();
+    this.echoGain = 1;
+    this.micPeak = 0;
+  }
+
+  /** Freeze the audio clock so queued words can resume after a false start. */
+  holdForSpeech(): object | null {
+    if (this.held || !this.speaking() || !this.responseId) return null;
+    const hold = { since: performance.now() };
+    this.held = hold;
+    void this.ctx().suspend().catch(() => this.releaseSpeech(hold));
+    return hold;
+  }
+
+  ownsHold(hold: object | null): boolean {
+    return !!hold && this.held === hold;
+  }
+
+  releaseSpeech(hold: object | null = this.held): void {
+    if (!this.ownsHold(hold)) return;
+    this.held = null;
+    void this.ctx().resume().catch(() => undefined);
   }
 
   /** Call from a click or key press so the browser allows sound. */
@@ -56,7 +136,7 @@ export class VoicePlayer {
       if (this.rate !== 1 && this.makeTempo) {
         this.tempo = this.makeTempo();
         this.tempo.playbackRate.value = this.rate;
-        this.tempo.connect(this.ctx().destination);
+        this.tempo.connect(this.speakerOutput());
       }
     }
     this.responseId = frame.response_id;
@@ -73,14 +153,18 @@ export class VoicePlayer {
     const source = context.createBufferSource();
     source.buffer = buffer;
     if (this.rate !== 1) source.playbackRate.value = this.rate;
-    source.connect(this.tempo ?? context.destination);
+    source.connect(this.tempo ?? this.speakerOutput());
     const start = Math.max(this.playhead, context.currentTime + 0.05);
     source.start(start);
     this.playhead = start + buffer.duration / this.rate;
     this.echoUntil = Math.max(this.echoUntil, this.playhead + this.echoTail(context));
+    if (!this.playing.length) this.playbackChanged?.(true);
     this.playing.push({ source, index: frame.index, start });
     source.onended = () => {
+      if (!this.playing.some(item => item.source === source)) return;
+      this.lastEndedIndex = Math.max(this.lastEndedIndex, frame.index);
       this.playing = this.playing.filter((item) => item.source !== source);
+      if (!this.playing.length) this.playbackChanged?.(false);
     };
   }
 
@@ -105,7 +189,7 @@ export class VoicePlayer {
   /** The last frame actually heard, for an interruption report. */
   heardIndex(): number {
     const now = this.context?.currentTime ?? 0;
-    let heard = -1;
+    let heard = this.lastEndedIndex;
     for (const item of this.playing) if (item.start <= now) heard = Math.max(heard, item.index);
     return Math.max(heard, 0);
   }
@@ -113,7 +197,11 @@ export class VoicePlayer {
   /** Stop at once, dropping anything queued. */
   stop(): void {
     if (this.context && this.speaking()) {
-      this.echoUntil = this.context.currentTime + this.echoTail(this.context);
+      // A paused reply has already spent some or all of its acoustic tail
+      // while we listened. Leave the mic open for the next words.
+      const quietSeconds = this.held && this.context.state === "suspended"
+        ? (performance.now() - this.held.since) / 1000 : 0;
+      this.echoUntil = this.context.currentTime + Math.max(0, this.echoTail(this.context) - quietSeconds);
     }
     for (const item of this.playing) {
       try {
@@ -122,8 +210,11 @@ export class VoicePlayer {
         /* already finished */
       }
     }
+    this.releaseSpeech(this.held);
+    this.lastEndedIndex = -1;
     this.tempo?.disconnect();
     this.tempo = null;
+    if (this.playing.length) this.playbackChanged?.(false);
     this.playing = [];
     this.playhead = 0;
   }

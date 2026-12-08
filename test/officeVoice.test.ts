@@ -26,6 +26,7 @@ test("late frames cannot restart an interrupted reply or mute a fresh session", 
   const scheduled: unknown[] = [];
   class FakeAudio {
     currentTime = 1;
+    createAnalyser() { return { connect() {} }; }
     createBuffer() { return {duration: 0.1, copyToChannel() {}}; }
     createBufferSource() { return {start() {scheduled.push(1);}, stop() {}, connect() {}}; }
   }
@@ -74,6 +75,7 @@ test("microphone protection follows scheduled sound, output latency and interrup
     get currentTime() { return now; }
     outputLatency = 0.12;
     baseLatency = 0.02;
+    createAnalyser() { return { connect() {} }; }
     createBuffer() { return { duration: 4, copyToChannel() {} }; }
     createBufferSource() { return { start() {}, stop() {}, connect() {} }; }
   }
@@ -96,4 +98,47 @@ test("microphone protection follows scheduled sound, output latency and interrup
   assert.ok(player.echoRemainingMs() > 480 && player.echoRemainingMs() < 500);
   now += 0.6;
   assert.equal(player.mayEcho(), false);
+});
+
+test("near-end speech can pause the speaker and a stale hold cannot resume another reply", t => {
+  let now = 1000;
+  let paused = 0;
+  let resumed = 0;
+  t.mock.method(performance, "now", () => now);
+  class Audio {
+    currentTime = 0;
+    createAnalyser() { return { connect() {}, getFloatTimeDomainData(samples: Float32Array) { samples.fill(0.2); } }; }
+    createBuffer() { return {duration: 6, copyToChannel() {}}; }
+    createBufferSource() { return {start() {}, stop() {}, connect() {}}; }
+    async suspend() { paused++; }
+    async resume() { resumed++; }
+  }
+  const original = Object.getOwnPropertyDescriptor(globalThis, "AudioContext");
+  Object.defineProperty(globalThis, "AudioContext", { configurable: true, value: Audio });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "AudioContext", original);
+    else Reflect.deleteProperty(globalThis, "AudioContext");
+  });
+  const player = new VoicePlayer();
+  const frame = { response_id: "first", generation: 1, index: 0, pcm: "AAA=" };
+  player.play(frame);
+  for (let i = 0; i < 420; i++) {
+    now += 10;
+    assert.equal(player.micInput(0.005), "silence");
+  }
+  assert.equal(player.micInput(0.04), "pass");
+  const hold = player.holdForSpeech();
+  assert.ok(hold);
+  assert.equal(paused, 1);
+  assert.equal(player.micInput(0.04), "silence");
+  now += 400;
+  assert.equal(player.micInput(0.04), "pass");
+  player.releaseSpeech(hold);
+  assert.equal(resumed, 1);
+  player.play({...frame, generation: 2, response_id: "next"});
+  const next = player.holdForSpeech();
+  player.releaseSpeech(hold);
+  assert.equal(player.ownsHold(next), true);
+  player.discardReply();
+  assert.equal(resumed, 2);
 });

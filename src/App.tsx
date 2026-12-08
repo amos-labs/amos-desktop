@@ -79,7 +79,9 @@ export default function App() {
   const [items, setItems] = useState<Item[]>([]);
   const [draft, setDraft] = useState("");
   const [replying, setReplying] = useState(false);
-  const player = useRef(new VoicePlayer());
+  const [audioPlaying, setAudioPlaying] = useState(false);
+  const [player] = useState(() => new VoicePlayer(setAudioPlaying));
+  const speechHold = useRef<object | null>(null);
   const seen = useRef(new Set<number>());
   const bottom = useRef<HTMLDivElement>(null);
   const [microphone, setMicrophone] = useState(() => savedMicrophone(localStorage.getItem(microphoneKey)));
@@ -108,7 +110,7 @@ export default function App() {
     activeSession.current = "";
     setReplying(false);
     micEpoch.current++; pendingTalk.current = false; setTranscribing(false);
-    listener.current?.stop(); player.current.stop();
+    listener.current?.stop(); player.stop();
     setShared(null); setDraft(""); setItems([]); setConnection("signed_out"); setSignedIn(false);
     autoStarted.current = false;
   }, []);
@@ -148,14 +150,14 @@ export default function App() {
           update(p.response_id, (item) => (item.kind === "reply" ? { ...item, status: p.status } : item));
           break;
         case "response.audio":
-          if (speakRef.current && viewRef.current === "conversation") player.current.play(p as AudioFrame, rateRef.current);
+          if (speakRef.current && viewRef.current === "conversation") player.play(p as AudioFrame, rateRef.current);
           break;
         case "response.audio.done":
-          followUps.current.finishReply(p.response_id, performance.now() + player.current.echoRemainingMs());
+          followUps.current.finishReply(p.response_id, performance.now() + player.echoRemainingMs());
           if (p.frames === 0 && speakRef.current) add({ kind: "note", key: crypto.randomUUID(), text: "Voice playback was unavailable for this reply." });
           break;
         case "response.interrupted":
-          player.current.interrupted(p.generation ?? 0);
+          player.interrupted(p.generation ?? 0);
           break;
         case "activity.begin":
           add({ kind: "activity", key: p.activity_id, label: p.label });
@@ -255,12 +257,12 @@ export default function App() {
   async function startConversation(chosen: "included" | "frontier" = model) {
     setBusy(true);
     setError(null);
-    player.current.unlock();
+    player.unlock();
     micEpoch.current++; setTranscribing(false);
     try {
       if (activeSession.current) retired.current.add(activeSession.current);
       listener.current?.stop();
-      player.current.resetSession();
+      player.resetSession();
       seen.current = new Set();
       setItems([]); setShared(null); setReplying(false); setConnection("connecting");
       const session = await invoke<SharedSession>("start_conversation", { model: chosen, speak, voice, shared: stream, clearAfter: clearAfter.current, expectedConversation: shared?.continuity_id });
@@ -305,28 +307,31 @@ export default function App() {
   async function toggleSpeak() {
     const next = !speak;
     setSpeak(next);
-    player.current.unlock();
-    if (!next) player.current.stop();
+    player.unlock();
+    if (!next) player.stop();
     if (connection !== "idle") await invoke("send_event", { kind: "voice.set", payload: { speak: next } });
   }
 
   // Talking over the reply: stop it here and say how much was heard.
   const interruptPlayback = useCallback(async () => {
-    if (!player.current.speaking()) return;
-    const heard = player.current.heardIndex();
-    player.current.discardReply();
+    if (!player.speaking()) return;
+    const heard = player.heardIndex();
+    player.discardReply();
     await invoke("send_event", {
-      kind: "playback.interrupted",
-      payload: { response_id: player.current.responseId, through_index: heard },
+      kind: "playback.interrupted", expectedSession: activeSession.current,
+      payload: { response_id: player.responseId, through_index: heard },
     }).catch(() => undefined);
   }, []);
 
   const sendSpoken = useCallback((pcm: Uint8Array) => {
+    const hold = speechHold.current;
+    speechHold.current = null;
     const session = activeSession.current;
     const epoch = micEpoch.current;
     const onlyAddressed = addressedRef.current;
     const startedAt = speechStartedAt.current;
     if (queuedClips.current >= 3) {
+      player.releaseSpeech(hold);
       setError("Voice input is catching up. Please repeat that last phrase.");
       return;
     }
@@ -353,6 +358,8 @@ export default function App() {
           return;
         }
         const action = speechAction(out.text, onlyAddressed && !followUp);
+        if (action.kind !== "ignore" && player.ownsHold(hold)) await interruptPlayback();
+        if (!current()) return;
         switch (action.kind) {
           case "ignore":
             diag("mic: wake phrase not recognized");
@@ -360,22 +367,21 @@ export default function App() {
             return;
           case "wake":
             followUps.current.openAfterCue(startedAt, performance.now());
-            await interruptPlayback();
-            if (speechStartedAt.current === startedAt) player.current.cue();
+            if (speechStartedAt.current === startedAt) player.cue();
             return;
           case "stop":
-            player.current.cue();
+            player.cue();
             micEpoch.current++;
-            listener.current?.stop(); player.current.stop(); setTranscribing(false);
+            listener.current?.stop(); player.stop(); setTranscribing(false);
             await invoke("send_event", { kind: "response.cancel", payload: {}, expectedSession: session });
             return;
           case "voice":
-            if (await chooseVoice(action.voice)) player.current.cue();
+            if (await chooseVoice(action.voice)) player.cue();
             return;
           case "coding":
           case "codingDraft":
             micEpoch.current++;
-            listener.current?.stop(); player.current.stop(); setTranscribing(false);
+            listener.current?.stop(); player.stop(); setTranscribing(false);
             if (action.kind === "codingDraft") setCodingDraft(action.text);
             setView("coding");
             return;
@@ -391,6 +397,7 @@ export default function App() {
           setError("Voice input stopped: " + String(e));
         }
       } finally {
+        player.releaseSpeech(hold);
         queuedClips.current--;
         if (current()) setTranscribing(false);
       }
@@ -402,18 +409,20 @@ export default function App() {
       requestPermission: () => invoke("request_microphone"),
       onSpeechStart: () => {
         speechStartedAt.current = performance.now();
+        speechHold.current = player.holdForSpeech();
       },
+      onDiscard: () => player.releaseSpeech(speechHold.current),
       onInput: setActiveInput,
       onClip: (pcm) => void sendSpoken(pcm),
       onState: (state) => {
         setListenState(state);
-        if (state === "off") { followUps.current.reset(); setListeningHint(""); setLevel(0); setActiveInput(""); }
+        if (state === "off") { player.resetMicrophone(); followUps.current.reset(); setListeningHint(""); setLevel(0); setActiveInput(""); }
         diag(`mic: state=${state}`);
       },
-      suppressInput: () => player.current.mayEcho(),
+      micInput: level => player.micInput(level),
       onLevel: level => {
         setLevel(level);
-        setListeningHint(player.current.mayEcho() ? "Amos is speaking…" :
+        setListeningHint(player.mayEcho() ? "Amos is speaking…" :
           addressedRef.current && followUps.current.allows(performance.now()) ? "Listening for your reply…" : "");
       },
       onProblem: (sentence) =>
@@ -469,7 +478,7 @@ export default function App() {
   async function startMic(device?: Microphone | null) {
     followUps.current.reset();
     setMicFeedback("");
-    player.current.unlock();
+    player.unlock();
     try {
       await listener.current?.start(device);
     } catch (e) {
@@ -514,7 +523,7 @@ export default function App() {
   function talkFromHome() {
     pendingTalk.current = true;
     setSpeak(true);
-    player.current.unlock();
+    player.unlock();
     void openConversation();
   }
 
@@ -522,7 +531,7 @@ export default function App() {
     const trimmed = text.trim();
     if (!trimmed) return;
     followUps.current.reset();
-    player.current.unlock();
+    player.unlock();
     await interruptPlayback();
     add({ kind: "me", key: `me-${Date.now()}`, text: trimmed });
     await invoke("send_event", { kind: "message.send", payload: { text: trimmed } });
@@ -540,8 +549,9 @@ export default function App() {
 
   async function stopReply() {
     followUps.current.reset();
-    player.current.discardReply();
-    await invoke("send_event", { kind: "response.cancel", payload: {} });
+    const session = activeSession.current;
+    await interruptPlayback();
+    if (replying) await invoke("send_event", { kind: "response.cancel", payload: {}, expectedSession: session });
   }
 
   async function attach() {
@@ -586,7 +596,7 @@ export default function App() {
   function openCoding() {
     pendingTalk.current = false; micEpoch.current++; setTranscribing(false);
     listener.current?.stop();
-    player.current.stop();
+    player.stop();
     setView("coding");
   }
 
@@ -646,7 +656,7 @@ export default function App() {
         <strong>{stream ? (stream === "company" ? "Company" : "Personal") + (shared ? " · " + shared.tenant_id.slice(0,8) : "") : "AMOS"}</strong>
         <div className="controls">
           <button onClick={() => {
-            pendingTalk.current = false; micEpoch.current++; listener.current?.stop(); player.current.stop();
+            pendingTalk.current = false; micEpoch.current++; listener.current?.stop(); player.stop();
             setTranscribing(false); setView("launch");
           }}>Home</button>
           <button onClick={openCoding}>Coding</button>
@@ -694,7 +704,7 @@ export default function App() {
             case "reply":
               return (
                 <div key={item.key} className="reply">
-                  <p>{item.text}</p>
+                  <Markdown text={item.text} />
                   {item.status && item.status !== "completed" && <span className="meta">{item.status}</span>}
                 </div>
               );
@@ -848,7 +858,7 @@ export default function App() {
             }
           }}
         />
-        {replying ? (
+        {replying || audioPlaying ? (
           <button onClick={stopReply}>Stop</button>
         ) : (
           <button className="primary" onClick={submit} disabled={!live || !draft.trim()}>

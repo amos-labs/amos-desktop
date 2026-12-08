@@ -26,7 +26,7 @@ npm run tauri build          # AMOS.app / .dmg on a Mac, .msi / setup.exe on Win
 - **Conversation:** `POST /api/v1/companion/sessions` with `mode: conversation`,
   then the session socket. The socket runs in Rust so it can carry the sign-in
   header; it reconnects and resumes from the last event seen.
-- **Microphone:** Hands-free listening detects speech locally, resamples clips to 24 kHz mono PCM and posts them to the hosted companion session. In either listening mode, wait for the spoken reply to finish before taking your next turn. Listening resumes automatically after the speaker echo clears.
+- **Microphone:** Hands-free listening detects speech locally, resamples clips to 24 kHz mono PCM and posts them to the hosted companion session. To interrupt during a reply, speak over it. With the wake phrase enabled, address AMOS. Playback pauses when the microphone detects a possible interruption and resumes if the sound is too short or the words are ignored.
 - **Speech:** `response.audio` frames (24 kHz PCM) play as they arrive. Typing
   while AMOS is speaking stops playback and sends `playback.interrupted` with the
   last frame heard; **Stop** sends `response.cancel`.
