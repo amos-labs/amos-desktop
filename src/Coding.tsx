@@ -11,14 +11,13 @@ type Review = {
   review_state?: string;
 };
 
-export function Coding({ onBack, initialTask, onTaskChange }: { onBack: () => void; initialTask: string; onTaskChange: (text: string) => void }) {
+export function Coding({ task, setTask }: { task: string; setTask: (text: string) => void }) {
   const [repo, setRepo] = useState("");
-  const task = initialTask;
-  const setTask = onTaskChange;
   const [provider, setProvider] = useState("amos-local");
   const [sharePatch, setSharePatch] = useState(false);
   const [check, setCheck] = useState("");
   const [approveCheck, setApproveCheck] = useState(false);
+  useEffect(() => { setApproveCheck(false); }, [task]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [jobId, setJobId] = useState(() => localStorage.getItem("amos-last-coding-job") ?? "");
@@ -77,9 +76,7 @@ export function Coding({ onBack, initialTask, onTaskChange }: { onBack: () => vo
     finally { setBusy(false); }
   }
 
-  return <main className="app">
-    <header><strong>AMOS · Coding</strong><button onClick={onBack}>Home</button></header>
-    <section className="coding-page">
+  return <section className="coding-page">
       <WorkerInbox />
       <div className="card coding-form">
         <h1>Work on a repository</h1>
@@ -125,6 +122,5 @@ export function Coding({ onBack, initialTask, onTaskChange }: { onBack: () => vo
           {review.patch ? <pre className="coding-patch">{review.patch}</pre> : <p className="fine">No patch available yet.</p>}
         </>}
       </div>
-    </section>
-  </main>;
+  </section>;
 }

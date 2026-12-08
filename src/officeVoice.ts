@@ -1,7 +1,7 @@
 export const voices = { Amos: "Amos", Ames: "Ames", Ryan: "Ryan", af_bella: "Bella", bm_george: "George" } as const;
 export type Voice = keyof typeof voices;
 type SpeechAction =
-  | { kind: "ignore" | "wake" | "stop" | "coding" }
+  | { kind: "ignore" | "wake" | "stop" | "coding" | "home" | "work" }
   | { kind: "message" | "codingDraft"; text: string }
   | { kind: "voice"; voice: Voice };
 
@@ -13,7 +13,11 @@ export function speechAction(transcript: string, addressedOnly: boolean): Speech
   if (!text) return { kind: address ? "wake" : "ignore" };
   const command = text.replace(/[’]/g, "'").replace(/[.!?]+$/, "").trim().toLowerCase();
   if (command === "stop listening") return { kind: "stop" };
-  if (address && command === "open coding") return { kind: "coding" };
+  if (address) {
+    for (const mode of ["home", "work", "coding"] as const) {
+      if (command === "open " + mode || command === "switch to " + mode + " mode") return {kind: mode};
+    }
+  }
   const task = address && /^draft a coding task\b[\s,:—-]+([\s\S]+)/i.exec(text);
   if (task) return { kind: "codingDraft", text: task[1].trim() };
   if (address) {
