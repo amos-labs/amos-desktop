@@ -33,7 +33,7 @@ export function SharedThread({session, onRevoked, onCursor}: {
         setReady(!document.hidden);
       } catch (error) {
         if (!live) return;
-        if (String(error).includes("Membership unavailable")) {
+        if (/Sign-in unavailable|Membership unavailable/.test(String(error))) {
           live = false;
           setJournal(emptyJournal());
           setJobs([]);
@@ -62,7 +62,7 @@ export function SharedThread({session, onRevoked, onCursor}: {
       setReady(false);
       setConfirm(null);
     } catch (error) {
-      if (String(error).includes("Membership unavailable")) onRevoked();
+      if (/Sign-in unavailable|Membership unavailable/.test(String(error))) onRevoked();
       else setStatus(String(error));
     } finally { setSaving(false); }
   }

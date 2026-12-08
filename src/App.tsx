@@ -255,7 +255,7 @@ export default function App() {
       if (stream) setShared(session);
     } catch (e) {
       setConnection("idle");
-      if (String(e).includes("Membership unavailable")) revoke();
+      if (/Sign-in unavailable|Membership unavailable/.test(String(e))) revoke();
       setError(String(e));
     } finally {
       setBusy(false);
