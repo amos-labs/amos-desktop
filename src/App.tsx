@@ -53,6 +53,12 @@ export default function App() {
     const saved = localStorage.getItem(voiceKey);
     return saved && Object.prototype.hasOwnProperty.call(voices, saved) ? saved as Voice : "Amos";
   });
+  const [speechRate, setSpeechRate] = useState(() => {
+    const saved = localStorage.getItem("amos.desktop.speech-rate");
+    return saved && ["1", "1.15", "1.5"].includes(saved) ? saved : "auto";
+  });
+  const rateRef = useRef(1);
+  rateRef.current = speechRate === "auto" ? (voice === "Amos" ? 1.15 : 1) : Number(speechRate);
   const [addressed, setAddressed] = useState(() => localStorage.getItem("amos.desktop.addressed") !== "false");
   const addressedRef = useRef(addressed);
   addressedRef.current = addressed;
@@ -128,7 +134,7 @@ export default function App() {
           update(p.response_id, (item) => (item.kind === "reply" ? { ...item, status: p.status } : item));
           break;
         case "response.audio":
-          if (speakRef.current && viewRef.current === "conversation") player.current.play(p as AudioFrame);
+          if (speakRef.current && viewRef.current === "conversation") player.current.play(p as AudioFrame, rateRef.current);
           break;
         case "response.audio.done":
           if (p.frames === 0 && speakRef.current) add({ kind: "note", key: crypto.randomUUID(), text: "Voice playback was unavailable for this reply." });
@@ -561,6 +567,17 @@ export default function App() {
           <select aria-label="Assistant voice" title="Voice for the next reply" value={voice} disabled={busy}
             onChange={(e) => void chooseVoice(e.target.value as Voice)}>
             {Object.entries(voices).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+          </select>
+          <select aria-label="Speaking speed" title="Speed for the next reply" value={speechRate}
+            onChange={event => {
+              const rate = event.target.value;
+              localStorage.setItem("amos.desktop.speech-rate", rate);
+              setSpeechRate(rate);
+            }}>
+            <option value="auto">Voice default</option>
+            <option value="1">1×</option>
+            <option value="1.15">1.15×</option>
+            <option value="1.5">1.5×</option>
           </select>
           <select
             value={model}

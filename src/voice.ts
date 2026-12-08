@@ -2,6 +2,8 @@
 // they arrive. The same rules as the meeting app: a frame from an older reply
 // (lower generation) is dropped; a newer generation stops what is playing.
 
+import type { SoundTouchNode } from "@soundtouchjs/audio-worklet";
+
 export type AudioFrame = {
   response_id: string;
   generation: number;
@@ -15,6 +17,10 @@ type Playing = { source: AudioBufferSourceNode; index: number; start: number };
 export class VoicePlayer {
   private context: AudioContext | null = null;
   private playhead = 0;
+  private loadingTempo?: Promise<void>;
+  private makeTempo?: () => SoundTouchNode;
+  private tempo: SoundTouchNode | null = null;
+  private rate = 1;
   private playing: Playing[] = [];
   private generation = 0;
   private discarded: string | null = null;
@@ -27,14 +33,30 @@ export class VoicePlayer {
 
   /** Call from a click or key press so the browser allows sound. */
   unlock(): void {
-    void this.ctx().resume();
+    const context = this.ctx();
+    void context.resume();
+    this.loadingTempo ??= Promise.all([
+      import("@soundtouchjs/audio-worklet"),
+      import("@soundtouchjs/audio-worklet/processor?url"),
+    ]).then(async ([{ SoundTouchNode }, { default: url }]) => {
+      await SoundTouchNode.register(context, url);
+      this.makeTempo = () => new SoundTouchNode({ context });
+    }).catch(error => console.warn("Using native voice pace", error));
   }
 
-  play(frame: AudioFrame): void {
+  play(frame: AudioFrame, requestedRate = 1): void {
     if (frame.generation < this.generation || frame.response_id === this.discarded) return;
     if (frame.generation > this.generation) {
       this.stop();
       this.generation = frame.generation;
+    }
+    if (!this.responseId || this.responseId !== frame.response_id || !this.playhead) {
+      this.rate = this.makeTempo ? requestedRate : 1;
+      if (this.rate !== 1 && this.makeTempo) {
+        this.tempo = this.makeTempo();
+        this.tempo.playbackRate.value = this.rate;
+        this.tempo.connect(this.ctx().destination);
+      }
     }
     this.responseId = frame.response_id;
     const raw = atob(frame.pcm);
@@ -49,10 +71,11 @@ export class VoicePlayer {
     buffer.copyToChannel(samples, 0);
     const source = context.createBufferSource();
     source.buffer = buffer;
-    source.connect(context.destination);
+    if (this.rate !== 1) source.playbackRate.value = this.rate;
+    source.connect(this.tempo ?? context.destination);
     const start = Math.max(this.playhead, context.currentTime + 0.05);
     source.start(start);
-    this.playhead = start + buffer.duration;
+    this.playhead = start + buffer.duration / this.rate;
     this.playing.push({ source, index: frame.index, start });
     source.onended = () => {
       this.playing = this.playing.filter((item) => item.source !== source);
@@ -81,6 +104,8 @@ export class VoicePlayer {
         /* already finished */
       }
     }
+    this.tempo?.disconnect();
+    this.tempo = null;
     this.playing = [];
     this.playhead = 0;
   }
