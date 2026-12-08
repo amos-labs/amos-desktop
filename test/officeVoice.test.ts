@@ -16,7 +16,7 @@ test("local voice commands require exact intent and never start a coding job", (
   assert.deepEqual(speechAction("AMOS, stop listening.", true), { kind: "stop" });
   assert.deepEqual(speechAction("AMOS, open coding.", true), { kind: "coding" });
   assert.deepEqual(speechAction("AMOS, draft a coding task: Review our sign-in form.", true), { kind: "codingDraft", text: "Review our sign-in form." });
-  for (const [name, id] of [["Ryan","Ryan"],["Bella","af_bella"],["George","bm_george"]]) {
+  for (const [name, id] of [["Amos","Amos"],["Ames","Ames"],["Ryan","Ryan"],["Bella","af_bella"],["George","bm_george"]]) {
     assert.deepEqual(speechAction("AMOS, use " + name + "’s voice.", true), {kind:"voice", voice:id});
   }
   assert.equal(speechAction("Tell me how to stop listening.", false).kind, "message");

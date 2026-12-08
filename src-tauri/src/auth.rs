@@ -275,7 +275,7 @@ async fn wait_for_code(
         let (ok, body) = match (param("state"), param("code"), param("error")) {
             (Some(state), Some(code), _) if state == expected_state => (
                 Ok(code),
-                "You are signed in to AMOS. You can close this window.",
+                "Return to AMOS Desktop to finish signing in. You can close this window.",
             ),
             (_, _, Some(error)) => (
                 Err(format!("sign-in was not completed ({error})")),

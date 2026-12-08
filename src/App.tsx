@@ -51,8 +51,16 @@ export default function App() {
   const [speak, setSpeak] = useState(true);
   const [voice, setVoice] = useState<Voice>(() => {
     const saved = localStorage.getItem(voiceKey);
-    return saved && Object.prototype.hasOwnProperty.call(voices, saved) ? saved as Voice : "Ryan";
+    return saved && Object.prototype.hasOwnProperty.call(voices, saved) ? saved as Voice : "Amos";
   });
+  const [speechRate, setSpeechRate] = useState(() => {
+    const saved = localStorage.getItem("amos.desktop.speech-rate");
+    const value = saved === null ? NaN : Number(saved);
+    return value >= 0.75 && value <= 1.5 ? value : null;
+  });
+  const rateRef = useRef(1);
+  const conversationRate = speechRate ?? (voice === "Amos" ? 1.15 : 1);
+  rateRef.current = conversationRate;
   const [addressed, setAddressed] = useState(() => localStorage.getItem("amos.desktop.addressed") !== "false");
   const addressedRef = useRef(addressed);
   addressedRef.current = addressed;
@@ -128,7 +136,7 @@ export default function App() {
           update(p.response_id, (item) => (item.kind === "reply" ? { ...item, status: p.status } : item));
           break;
         case "response.audio":
-          if (speakRef.current && viewRef.current === "conversation") player.current.play(p as AudioFrame);
+          if (speakRef.current && viewRef.current === "conversation") player.current.play(p as AudioFrame, rateRef.current);
           break;
         case "response.audio.done":
           if (p.frames === 0 && speakRef.current) add({ kind: "note", key: crypto.randomUUID(), text: "Voice playback was unavailable for this reply." });
@@ -247,7 +255,7 @@ export default function App() {
       if (stream) setShared(session);
     } catch (e) {
       setConnection("idle");
-      if (String(e).includes("Membership unavailable")) revoke();
+      if (/Sign-in unavailable|Membership unavailable/.test(String(e))) revoke();
       setError(String(e));
     } finally {
       setBusy(false);
@@ -562,6 +570,7 @@ export default function App() {
             onChange={(e) => void chooseVoice(e.target.value as Voice)}>
             {Object.entries(voices).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
           </select>
+
           <select
             value={model}
             disabled={busy}
@@ -685,6 +694,19 @@ export default function App() {
       </section>
 
       <section className="voice-bar" aria-label="Hands-free voice">
+        <div className="voice-speed">
+          <label htmlFor="voice-speed">Speaking speed · {conversationRate.toFixed(2)}×</label>
+          <input id="voice-speed" type="range" min="0.75" max="1.5" step="0.05" value={conversationRate}
+            aria-valuetext={conversationRate.toFixed(2) + " times normal"} onChange={event => {
+              const rate = event.currentTarget.valueAsNumber;
+              localStorage.setItem("amos.desktop.speech-rate", String(rate));
+              setSpeechRate(rate);
+            }} />
+          <button className="quiet" disabled={speechRate === null} onClick={() => {
+            localStorage.removeItem("amos.desktop.speech-rate");
+            setSpeechRate(null);
+          }}>Use voice default</button>
+        </div>
         <div>
           <strong role="status">{listenState === "opening" ? "Opening microphone…" : listenState === "off" ? "Microphone off" : listenState === "hearing" ? "Hearing you…" : transcribing ? "Transcribing…" : addressed ? "Listening for “Hey AMOS”" : "Listening"}</strong>
           <p>{listenState === "off" ? "Start Talk to use your microphone." : "AMOS transcribes detected speech while Talk is on. Say “AMOS, stop listening” to end."}</p>

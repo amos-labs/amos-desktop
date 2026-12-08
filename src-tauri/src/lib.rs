@@ -40,7 +40,15 @@ async fn reply(response: reqwest::Response) -> Result<Value, String> {
     let status = response.status();
     let body: Value = response.json().await.unwrap_or(Value::Null);
     if matches!(status.as_u16(), 401 | 403) {
-        return Err(format!("Membership unavailable (HTTP {})", status.as_u16()));
+        let detail = body["error"]
+            .as_str()
+            .unwrap_or("AMOS could not verify this session.");
+        let label = if status.as_u16() == 401 {
+            "Sign-in unavailable"
+        } else {
+            "Membership unavailable"
+        };
+        return Err(format!("{label} (HTTP {}): {detail}", status.as_u16()));
     }
     if status.is_success() {
         Ok(body)

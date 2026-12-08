@@ -1,4 +1,4 @@
-export const voices = { Ryan: "Ryan", af_bella: "Bella", bm_george: "George" } as const;
+export const voices = { Amos: "Amos", Ames: "Ames", Ryan: "Ryan", af_bella: "Bella", bm_george: "George" } as const;
 export type Voice = keyof typeof voices;
 type SpeechAction =
   | { kind: "ignore" | "wake" | "stop" | "coding" }

@@ -45,7 +45,7 @@ Choose **Talk to AMOS** and sign in if prompted. Leave the app open while using 
 
 On Omarchy, WebKit uses the GStreamer audio plugins to open the microphone and play replies. If AMOS cannot find a device that works in other apps, install them with `omarchy pkg add gst-plugins-base gst-plugins-good` and reopen AMOS.
 
-Choose Ryan, Bella or George in the conversation toolbar, or say “AMOS, switch to Bella.” The selected voice is remembered on this desktop and restored on reconnect. “AMOS, open coding” opens the local workspace. “AMOS, draft a coding task: review the sign-in form” fills in the task for you to review before starting the job.
+Choose Amos, Ames, Ryan, Bella or George in the conversation toolbar, or say “AMOS, switch to Bella.” The desktop remembers your voice and speaking speed. Amos defaults to 1.15× in conversation. Use the speed slider or select **Use voice default** to reset it. “AMOS, open coding” opens the local workspace. “AMOS, draft a coding task: review the sign-in form” fills in the task for you to review before starting the job.
 
 ## Continue from Omarchy to terminal to Mac
 
