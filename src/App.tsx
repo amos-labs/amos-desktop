@@ -51,7 +51,7 @@ export default function App() {
   const [speak, setSpeak] = useState(true);
   const [voice, setVoice] = useState<Voice>(() => {
     const saved = localStorage.getItem(voiceKey);
-    return saved && Object.prototype.hasOwnProperty.call(voices, saved) ? saved as Voice : "Ryan";
+    return saved && Object.prototype.hasOwnProperty.call(voices, saved) ? saved as Voice : "Amos";
   });
   const [addressed, setAddressed] = useState(() => localStorage.getItem("amos.desktop.addressed") !== "false");
   const addressedRef = useRef(addressed);

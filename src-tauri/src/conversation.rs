@@ -20,6 +20,8 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub enum Voice {
     #[default]
+    Amos,
+    Ames,
     Ryan,
     #[serde(rename = "af_bella")]
     Bella,

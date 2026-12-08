@@ -152,7 +152,7 @@ try {
   await waitFor(() => evaluate("!!window.button && !!button('Talk to AMOS')"));
   await evaluate("button('Talk to AMOS').click()");
   await waitFor(() => evaluate("!!window.say && !!button('Stop listening') && document.body.textContent.includes('Listening for')"));
-  assert.equal(await evaluate("openVoice"), "Ryan");
+  assert.equal(await evaluate("openVoice"), "Amos");
   await evaluate("say('this is a conversation with a colleague')");
   await waitFor(() => evaluate("window.clipCount === 1"));
   assert.equal(await evaluate("voiceEvents.some(e=>e.kind==='message.send')"),false);
