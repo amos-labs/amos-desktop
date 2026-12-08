@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { SpeechGate, toPcm24k } from "../src/listen.ts";
+import { Listener, SpeechGate, toPcm24k } from "../src/listen.ts";
 
 const RATE = 48000;
 const BLOCK = 480; // 10 ms
@@ -54,4 +54,57 @@ test("audio is resampled to 24 kHz signed 16-bit little-endian", () => {
   const view = new DataView(pcm.buffer);
   assert.equal(view.getInt16(0, true), -32767);
   assert.equal(view.getInt16(200, true), Math.round(0.5 * 32767));
+});
+
+test("quiet connected syllables reach transcription at native worklet block sizes", () => {
+  for (const rate of [44100, 48000]) {
+    const clips: Float32Array[] = [];
+    const gate = new SpeechGate(rate, { start() {}, end() {}, strict: () => false, clip: samples => clips.push(samples) });
+    const feed = (ms: number, amplitude: number) => {
+      for (let t = 0; t < ms; t += 128000 / rate) {
+        gate.feed(Float32Array.from({ length: 128 }, (_, i) => amplitude * Math.sin(i / 3)));
+      }
+    };
+    feed(500, 0.002);
+    for (let syllable = 0; syllable < 7; syllable++) {
+      feed(72, 0.03);
+      feed(30, 0.003);
+    }
+    feed(1000, 0.002);
+    assert.equal(clips.length, 1);
+  }
+});
+
+test("an unplugged saved microphone never sends audio from the default input", async (t) => {
+  let stopped = 0;
+  let requests = 0;
+  const states: string[] = [];
+  const devices = {
+    enumerateDevices: async () => [{ kind: "audioinput", deviceId: "internal", label: "Laptop" }],
+    getUserMedia: async () => {
+      requests++;
+      return { getTracks: () => [{ stop: () => stopped++ }] };
+    },
+  };
+  const originalAudio = Object.getOwnPropertyDescriptor(globalThis, "AudioContext");
+  const originalDevices = Object.getOwnPropertyDescriptor(navigator, "mediaDevices");
+  Object.defineProperty(globalThis, "AudioContext", { configurable: true, value: class {
+    async resume() {}
+    async close() {}
+  } });
+  Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: devices });
+  t.after(() => {
+    if (originalAudio) Object.defineProperty(globalThis, "AudioContext", originalAudio);
+    else Reflect.deleteProperty(globalThis, "AudioContext");
+    if (originalDevices) Object.defineProperty(navigator, "mediaDevices", originalDevices);
+    else Reflect.deleteProperty(navigator, "mediaDevices");
+  });
+  const listener = new Listener({
+    requestPermission: async () => {}, onSpeechStart() {}, onClip: () => assert.fail("wrong microphone sent audio"),
+    onState: state => states.push(state), amosSpeaking: () => false,
+  });
+  await assert.rejects(listener.start({ id: "unplugged", label: "Webcam" }), /unavailable/);
+  assert.equal(requests, 1);
+  assert.equal(stopped, 1);
+  assert.deepEqual(states, ["opening", "off"]);
 });

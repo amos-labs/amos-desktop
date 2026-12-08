@@ -8,11 +8,14 @@
 //     `onClip` as 24 kHz mono signed-16 PCM.
 // Nothing is recorded between utterances.
 
+import { listMicrophones, matchMicrophone, type Microphone } from "./microphones.ts";
+
 export type ListenState = "opening" | "off" | "listening" | "hearing";
 
 export type ListenerOptions = {
   requestPermission: () => Promise<void>;
   onSpeechStart: () => void;
+  onInput?: (name: string) => void;
   onClip: (pcm: Uint8Array) => void;
   onState: (state: ListenState) => void;
   /** True while AMOS is speaking: it then takes a clearer voice to start. */
@@ -26,10 +29,10 @@ export type ListenerOptions = {
 };
 
 const TARGET_RATE = 24000;
-const START_MS = 160; // this long above the threshold starts an utterance
+const START_MS = 95; // this long above the threshold starts an utterance
 const END_MS = 850; // this long of quiet ends it
 const LEAD_MS = 300; // kept from just before the start
-const MIN_SPEECH_MS = 300; // shorter bursts are coughs and clicks
+const MIN_SPEECH_MS = 240; // shorter bursts are coughs and clicks
 const MAX_CLIP_MS = 55_000; // the platform takes 60 s; send long speech in parts
 
 export function rms(block: Float32Array): number {
@@ -77,6 +80,7 @@ export class SpeechGate {
   private floor = 0.004;
   private loudMs = 0;
   private quietMs = 0;
+  private onsetGapMs = 0;
   private speechMs = 0;
   private lead: Float32Array[] = [];
   private leadMs = 0;
@@ -98,14 +102,24 @@ export class SpeechGate {
     const threshold = Math.max(strict ? 0.035 : 0.012, this.floor * (strict ? 5 : 3));
     const loud = level > threshold;
     if (!this.speaking) {
-      // The floor follows the room while nobody is talking.
-      this.floor = this.floor * 0.98 + Math.min(level, 0.05) * 0.02;
+      // Do not learn the start of a sentence as room noise. Worklet blocks
+      // are typically just 128 samples, so smoothing must use elapsed time.
+      if (!loud && this.loudMs === 0) {
+        const weight = 1 - Math.exp(-ms / 750);
+        this.floor += (Math.min(level, 0.05) - this.floor) * weight;
+      }
       this.lead.push(block);
       this.leadMs += ms;
       while (this.leadMs > LEAD_MS && this.lead.length > 1) {
         this.leadMs -= (this.lead.shift()!.length / this.rate) * 1000;
       }
-      this.loudMs = loud ? this.loudMs + ms : 0;
+      if (loud) {
+        this.loudMs += ms;
+        this.onsetGapMs = 0;
+      } else {
+        this.onsetGapMs += ms;
+        if (this.onsetGapMs > 55) this.loudMs = 0;
+      }
       if (this.loudMs >= START_MS) {
         this.speaking = true;
         this.clip = [...this.lead];
@@ -140,6 +154,7 @@ export class SpeechGate {
     this.loudMs = 0;
     this.quietMs = 0;
     this.speechMs = 0;
+    this.onsetGapMs = 0;
     this.events.end();
     if (enough) this.events.clip(samples);
   }
@@ -162,7 +177,7 @@ export class Listener {
 
   /** Call straight from the click: the audio is created before any wait, so
    * the browser counts it as started by the person and lets it run. */
-  async start(): Promise<void> {
+  async start(preferred?: Microphone | null): Promise<void> {
     if (this.on) return;
     const attempt = ++this.attempt;
     const log = this.options.log ?? (() => undefined);
@@ -172,15 +187,39 @@ export class Listener {
     const resumed = context.resume().catch(() => undefined);
     try {
       if (!navigator.mediaDevices?.getUserMedia) throw Error("Microphone capture is unavailable in this window.");
+      let deviceId: string | undefined;
+      if (preferred) {
+        let device = matchMicrophone(preferred, await listMicrophones());
+        if (attempt !== this.attempt) return;
+        if (!device) {
+          // WebKit hides labels and rotates IDs on a fresh launch. Obtain
+          // names under this Talk gesture, then open only the saved input.
+          await this.options.requestPermission();
+          if (attempt !== this.attempt) return;
+          const probe = await navigator.mediaDevices.getUserMedia({ audio: true });
+          try {
+            if (attempt !== this.attempt) return;
+            this.stream = probe;
+            device = matchMicrophone(preferred, await listMicrophones());
+          } finally {
+            probe.getTracks().forEach(track => track.stop());
+            if (this.stream === probe) this.stream = null;
+          }
+        }
+        if (attempt !== this.attempt) return;
+        if (!device) throw Error("The saved microphone is unavailable.");
+        deviceId = device.id;
+      }
       await this.options.requestPermission();
       if (attempt !== this.attempt) return;
       const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+        audio: { ...(deviceId ? { deviceId: { exact: deviceId } } : {}), echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
       });
       if (attempt !== this.attempt) { stream.getTracks().forEach(track => track.stop()); return; }
       this.stream = stream;
       const track = stream.getAudioTracks()[0];
       if (!track) throw Error("No microphone input was found.");
+      this.options.onInput?.(track.label);
       track.onended = () => {
         if (attempt !== this.attempt) return;
         this.stop();
