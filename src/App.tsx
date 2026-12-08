@@ -5,7 +5,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { Markdown } from "./Markdown";
 import { Coding } from "./Coding";
 import { hostedRestore } from "./hosted";
-import { voices, speechAction, type Voice } from "./officeVoice";
+import { voices, VoiceFollowUp, speechAction, type Voice } from "./officeVoice";
 import { VoicePlayer, type AudioFrame } from "./voice";
 import { Listener, type ListenState } from "./listen";
 import { SharedThread } from "./SharedThread";
@@ -71,8 +71,9 @@ export default function App() {
   const micEpoch = useRef(0);
   const clipQueue = useRef(Promise.resolve());
   const queuedClips = useRef(0);
-  const wakeUntil = useRef(0);
-  const startedAfterCue = useRef(false);
+  const followUps = useRef(new VoiceFollowUp());
+  const [listeningHint, setListeningHint] = useState("");
+  const speechStartedAt = useRef(0);
   const [transcribing, setTranscribing] = useState(false);
   const [connection, setConnection] = useState("idle");
   const [items, setItems] = useState<Item[]>([]);
@@ -134,6 +135,7 @@ export default function App() {
       const p = event.payload ?? {};
       switch (event.type) {
         case "response.begin":
+          followUps.current.beginReply(p.response_id);
           setReplying(true);
           add({ kind: "reply", key: p.response_id, text: "" });
           break;
@@ -141,6 +143,7 @@ export default function App() {
           update(p.response_id, (item) => (item.kind === "reply" ? { ...item, text: item.text + p.text } : item));
           break;
         case "response.done":
+          if (!speakRef.current && p.status === "completed") followUps.current.finishReply(p.response_id, performance.now());
           setReplying(false);
           update(p.response_id, (item) => (item.kind === "reply" ? { ...item, status: p.status } : item));
           break;
@@ -148,6 +151,7 @@ export default function App() {
           if (speakRef.current && viewRef.current === "conversation") player.current.play(p as AudioFrame, rateRef.current);
           break;
         case "response.audio.done":
+          followUps.current.finishReply(p.response_id, performance.now() + player.current.echoRemainingMs());
           if (p.frames === 0 && speakRef.current) add({ kind: "note", key: crypto.randomUUID(), text: "Voice playback was unavailable for this reply." });
           break;
         case "response.interrupted":
@@ -321,10 +325,7 @@ export default function App() {
     const session = activeSession.current;
     const epoch = micEpoch.current;
     const onlyAddressed = addressedRef.current;
-    // Claim the follow-up when speech begins. ASR and a long sentence can
-    // both finish after the cue window has elapsed.
-    const followUp = startedAfterCue.current;
-    if (followUp) wakeUntil.current = 0;
+    const startedAt = speechStartedAt.current;
     if (queuedClips.current >= 3) {
       setError("Voice input is catching up. Please repeat that last phrase.");
       return;
@@ -336,6 +337,10 @@ export default function App() {
     clipQueue.current = clipQueue.current.then(async () => {
       try {
         if (!current()) return;
+        // The wake clip ahead of this one may still have been transcribing
+        // when this utterance started. Consume its window in capture order.
+        const followUp = followUps.current.allows(startedAt);
+        if (followUp) followUps.current.reset();
         setMicFeedback("");
         diag("mic: clip submitted");
         setTranscribing(true);
@@ -354,9 +359,9 @@ export default function App() {
             setMicFeedback("Speech detected. Say “Hey Amos” first or turn off the wake phrase.");
             return;
           case "wake":
-            wakeUntil.current = performance.now() + 8000;
+            followUps.current.openAfterCue(startedAt, performance.now());
             await interruptPlayback();
-            player.current.cue();
+            if (speechStartedAt.current === startedAt) player.current.cue();
             return;
           case "stop":
             player.current.cue();
@@ -375,6 +380,7 @@ export default function App() {
             setView("coding");
             return;
           case "message":
+            if (onlyAddressed) followUps.current.expectReply();
             await invoke("send_event", { kind: "message.send", payload: { text: action.text }, expectedSession: session });
             diag("mic: message sent");
             if (current()) add({ kind: "me", key: crypto.randomUUID(), text: action.text });
@@ -395,24 +401,27 @@ export default function App() {
     listener.current = new Listener({
       requestPermission: () => invoke("request_microphone"),
       onSpeechStart: () => {
-        startedAfterCue.current = performance.now() < wakeUntil.current;
-        if (!addressedRef.current) void interruptPlayback();
+        speechStartedAt.current = performance.now();
       },
       onInput: setActiveInput,
       onClip: (pcm) => void sendSpoken(pcm),
       onState: (state) => {
         setListenState(state);
-        if (state === "off") { setLevel(0); setActiveInput(""); }
+        if (state === "off") { followUps.current.reset(); setListeningHint(""); setLevel(0); setActiveInput(""); }
         diag(`mic: state=${state}`);
       },
-      amosSpeaking: () => player.current.speaking(),
-      onLevel: setLevel,
+      suppressInput: () => player.current.mayEcho(),
+      onLevel: level => {
+        setLevel(level);
+        setListeningHint(player.current.mayEcho() ? "Amos is speaking…" :
+          addressedRef.current && followUps.current.allows(performance.now()) ? "Listening for your reply…" : "");
+      },
       onProblem: (sentence) =>
         add({ kind: "note", key: `mic-${Date.now()}`, text: sentence, error: true }),
       log: diag,
     });
     return () => listener.current?.stop();
-  }, [interruptPlayback, sendSpoken, add, diag]);
+  }, [sendSpoken, add, diag]);
 
   useEffect(() => {
     if (view !== "conversation" || !signedIn || !navigator.mediaDevices?.enumerateDevices) return;
@@ -458,7 +467,7 @@ export default function App() {
   }
 
   async function startMic(device?: Microphone | null) {
-    wakeUntil.current = 0;
+    followUps.current.reset();
     setMicFeedback("");
     player.current.unlock();
     try {
@@ -512,6 +521,7 @@ export default function App() {
   async function sendText(text: string) {
     const trimmed = text.trim();
     if (!trimmed) return;
+    followUps.current.reset();
     player.current.unlock();
     await interruptPlayback();
     add({ kind: "me", key: `me-${Date.now()}`, text: trimmed });
@@ -529,6 +539,7 @@ export default function App() {
   }
 
   async function stopReply() {
+    followUps.current.reset();
     player.current.discardReply();
     await invoke("send_event", { kind: "response.cancel", payload: {} });
   }
@@ -796,15 +807,15 @@ export default function App() {
           }}>Use voice default</button>
         </div>
         <div>
-          <strong role="status">{listenState === "opening" ? "Opening microphone…" : listenState === "off" ? "Microphone off" : listenState === "hearing" ? "Hearing you…" : transcribing ? "Transcribing…" : addressed ? "Listening for “Hey AMOS”" : "Listening"}</strong>
+          <strong role="status">{listenState === "opening" ? "Opening microphone…" : listenState === "off" ? "Microphone off" : listenState === "hearing" ? "Hearing you…" : transcribing ? "Transcribing…" : listeningHint || (addressed ? "Listening for “Hey AMOS”" : "Listening")}</strong>
           {activeInput && <p>Using {activeInput}</p>}
           {micFeedback && <p role="status">{micFeedback}</p>}
           <p>{listenState === "off" ? "Start Talk to use your microphone." : "AMOS transcribes detected speech while Talk is on. Say “AMOS, stop listening” to end."}</p>
         </div>
         <label><input type="checkbox" checked={addressed} onChange={e => {
-          const next = e.target.checked; micEpoch.current++; wakeUntil.current = 0; startedAfterCue.current = false; setTranscribing(false);
+          const next = e.target.checked; micEpoch.current++; followUps.current.reset(); speechStartedAt.current = 0; setTranscribing(false);
           setAddressed(next); localStorage.setItem("amos.desktop.addressed", String(next));
-        }} /> Only answer “Hey AMOS”</label>
+        }} /> Start with “Hey AMOS”</label>
       </section>
       <footer>
         <button

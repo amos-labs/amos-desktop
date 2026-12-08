@@ -24,3 +24,47 @@ export function speechAction(transcript: string, addressedOnly: boolean): Speech
   }
   return { kind: "message", text };
 }
+
+// A spoken invitation can open one follow-up. Typed turns and unrelated
+// responses never arm this window.
+export class VoiceFollowUp {
+  private from = 0;
+  private until = 0;
+  private awaitingReply = false;
+  private replyId: string | null = null;
+
+  reset() {
+    this.from = this.until = 0;
+    this.awaitingReply = false;
+    this.replyId = null;
+  }
+
+  allows(startedAt: number) {
+    return this.until > 0 && startedAt >= this.from && startedAt <= this.until;
+  }
+
+  openAfterCue(startedAt: number, now: number) {
+    this.reset();
+    this.from = startedAt;
+    this.until = now + 8000;
+  }
+
+  expectReply() {
+    this.reset();
+    this.awaitingReply = true;
+  }
+
+  beginReply(id: string) {
+    if (this.awaitingReply) {
+      this.awaitingReply = false;
+      this.replyId = id;
+    }
+  }
+
+  finishReply(id: string, audibleEnd: number) {
+    if (this.replyId !== id) return;
+    this.reset();
+    this.from = audibleEnd;
+    this.until = audibleEnd + 8000;
+  }
+}

@@ -17,6 +17,7 @@ type Playing = { source: AudioBufferSourceNode; index: number; start: number };
 export class VoicePlayer {
   private context: AudioContext | null = null;
   private playhead = 0;
+  private echoUntil = 0;
   private loadingTempo?: Promise<void>;
   private makeTempo?: () => SoundTouchNode;
   private tempo: SoundTouchNode | null = null;
@@ -76,6 +77,7 @@ export class VoicePlayer {
     const start = Math.max(this.playhead, context.currentTime + 0.05);
     source.start(start);
     this.playhead = start + buffer.duration / this.rate;
+    this.echoUntil = Math.max(this.echoUntil, this.playhead + this.echoTail(context));
     this.playing.push({ source, index: frame.index, start });
     source.onended = () => {
       this.playing = this.playing.filter((item) => item.source !== source);
@@ -85,6 +87,19 @@ export class VoicePlayer {
   /** Whether speech is still coming out of the speakers. */
   speaking(): boolean {
     return !!this.context && this.playhead > this.context.currentTime;
+  }
+
+  // Account for the output device, the tempo worklet and room reflections.
+  private echoTail(context: AudioContext): number {
+    return (context.outputLatency || 0) + (context.baseLatency || 0) + 0.35;
+  }
+
+  echoRemainingMs(): number {
+    return this.context ? Math.max(0, this.echoUntil - this.context.currentTime) * 1000 : 0;
+  }
+
+  mayEcho(): boolean {
+    return this.echoRemainingMs() > 0;
   }
 
   /** The last frame actually heard, for an interruption report. */
@@ -97,6 +112,9 @@ export class VoicePlayer {
 
   /** Stop at once, dropping anything queued. */
   stop(): void {
+    if (this.context && this.speaking()) {
+      this.echoUntil = this.context.currentTime + this.echoTail(this.context);
+    }
     for (const item of this.playing) {
       try {
         item.source.stop();
@@ -119,7 +137,10 @@ export class VoicePlayer {
     gain.gain.setValueAtTime(0.035, ctx.currentTime);
     gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.09);
     tone.connect(gain).connect(ctx.destination);
-    tone.start(); tone.stop(ctx.currentTime + 0.09);
+    const end = ctx.currentTime + 0.09;
+    // A short cue ends as the follow-up window opens.
+    this.echoUntil = Math.max(this.echoUntil, end + (ctx.outputLatency || 0) + (ctx.baseLatency || 0));
+    tone.start(); tone.stop(end);
   }
 
   discardReply(): void {

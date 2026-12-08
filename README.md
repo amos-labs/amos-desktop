@@ -26,7 +26,7 @@ npm run tauri build          # AMOS.app / .dmg on a Mac, .msi / setup.exe on Win
 - **Conversation:** `POST /api/v1/companion/sessions` with `mode: conversation`,
   then the session socket. The socket runs in Rust so it can carry the sign-in
   header; it reconnects and resumes from the last event seen.
-- **Microphone:** Hands-free listening detects speech locally, resamples clips to 24 kHz mono PCM and posts them to the hosted companion session. Speaking during playback interrupts the response.
+- **Microphone:** Hands-free listening detects speech locally, resamples clips to 24 kHz mono PCM and posts them to the hosted companion session. In either listening mode, wait for the spoken reply to finish before taking your next turn. Listening resumes automatically after the speaker echo clears.
 - **Speech:** `response.audio` frames (24 kHz PCM) play as they arrive. Typing
   while AMOS is speaking stops playback and sends `playback.interrupted` with the
   last frame heard; **Stop** sends `response.cancel`.
@@ -41,7 +41,7 @@ The current client requires the AMOS companion API for sign-in, speech and conve
 
 ## Hands-free in the office
 
-Choose **Talk to AMOS** and sign in if prompted. Leave the app open while using other applications. The microphone indicator shows when listening starts. AMOS transcribes detected speech on the hosted service. With **Only answer “Hey AMOS”** enabled, unaddressed transcripts are discarded before reaching the assistant. Say “Hey AMOS, what’s next?” or say “Hey AMOS,” wait for the tone, then speak. Turn the checkbox off for a continuous conversation. **Stop listening** or “AMOS, stop listening” closes the microphone.
+Choose **Talk to AMOS** and sign in if prompted. Leave the app open while using other applications. The microphone indicator shows when listening starts. AMOS transcribes detected speech on the hosted service. With **Start with “Hey AMOS”** enabled, say “Hey AMOS, what’s next?” or say “Hey AMOS,” wait for the tone, then speak. After Amos finishes an invited reply, you have eight seconds to start a follow-up without repeating its name. After a pause, use the wake phrase again. Turn the checkbox off for continuous conversation. **Stop listening** or “AMOS, stop listening” closes the microphone.
 
 Choose **Microphone** in the conversation to use the system default or a specific input, such as a USB webcam. **Refresh microphones** reveals device names when permission is needed. While Talk is on, the app shows the active input. The choice is saved on this computer.
 

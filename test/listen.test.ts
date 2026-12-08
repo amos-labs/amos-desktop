@@ -11,12 +11,12 @@ function tone(level: number): Float32Array {
   return block;
 }
 
-function run(plan: Array<[number, number]>, strict = false) {
+function run(plan: Array<[number, number]>, suppress = false) {
   const clips: Float32Array[] = [];
   let starts = 0;
   let ends = 0;
-  const gate = new SpeechGate(RATE, { start: () => starts++, end: () => ends++, clip: (c) => clips.push(c), strict: () => strict });
-  for (const [level, ms] of plan) for (let t = 0; t < ms; t += 10) gate.feed(tone(level));
+  const gate = new SpeechGate(RATE, { start: () => starts++, end: () => ends++, clip: (c) => clips.push(c) });
+  for (const [level, ms] of plan) for (let t = 0; t < ms; t += 10) gate.feed(tone(level), suppress);
   return { clips, starts, ends };
 }
 
@@ -31,14 +31,14 @@ test("speech between quiet stretches becomes one clip with a lead-in", () => {
 
 test("a click or cough is not sent", () => {
   const { clips, starts, ends } = run([[0.001, 1000], [0.3, 200], [0.001, 1500]]);
-  assert.equal(starts, 1, "it does stop AMOS, as any sound would");
+  assert.equal(starts, 1, "the brief sound crosses the onset threshold");
   assert.equal(ends, 1, "a short sound returns the indicator to listening");
   assert.equal(clips.length, 0);
 });
 
-test("while AMOS talks it takes a clearer voice to cut in", () => {
-  assert.equal(run([[0.001, 1000], [0.025, 1000], [0.001, 1000]], true).starts, 0);
-  assert.equal(run([[0.001, 1000], [0.025, 1000], [0.001, 1000]], false).starts, 1);
+test("playback suppression blocks even loud room audio", () => {
+  assert.equal(run([[0.001, 1000], [0.65, 1000], [0.001, 1000]], true).starts, 0);
+  assert.equal(run([[0.001, 1000], [0.65, 1000], [0.001, 1000]], false).starts, 1);
 });
 
 test("long speech is sent in parts", () => {
@@ -59,7 +59,7 @@ test("audio is resampled to 24 kHz signed 16-bit little-endian", () => {
 test("quiet connected syllables reach transcription at native worklet block sizes", () => {
   for (const rate of [44100, 48000]) {
     const clips: Float32Array[] = [];
-    const gate = new SpeechGate(rate, { start() {}, end() {}, strict: () => false, clip: samples => clips.push(samples) });
+    const gate = new SpeechGate(rate, { start() {}, end() {}, clip: samples => clips.push(samples) });
     const feed = (ms: number, amplitude: number) => {
       for (let t = 0; t < ms; t += 128000 / rate) {
         gate.feed(Float32Array.from({ length: 128 }, (_, i) => amplitude * Math.sin(i / 3)));
@@ -101,10 +101,35 @@ test("an unplugged saved microphone never sends audio from the default input", a
   });
   const listener = new Listener({
     requestPermission: async () => {}, onSpeechStart() {}, onClip: () => assert.fail("wrong microphone sent audio"),
-    onState: state => states.push(state), amosSpeaking: () => false,
+    onState: state => states.push(state), suppressInput: () => false,
   });
   await assert.rejects(listener.start({ id: "unplugged", label: "Webcam" }), /unavailable/);
   assert.equal(requests, 1);
   assert.equal(stopped, 1);
   assert.deepEqual(states, ["opening", "off"]);
+});
+
+
+test("speaker echo discards partial speech and lead-in, then accepts the next user turn", () => {
+  const clips: Float32Array[] = [];
+  let starts = 0;
+  let ends = 0;
+  const gate = new SpeechGate(RATE, { start: () => starts++, end: () => ends++,
+    clip: samples => clips.push(samples) });
+  const feed = (ms: number, value: number, suppress = false) => {
+    for (let t = 0; t < ms; t += 10) gate.feed(new Float32Array(BLOCK).fill(value), suppress);
+  };
+  feed(280, 0.2);
+  feed(1300, 0.6, true);
+  feed(200, 0.4, true); // Acoustic tail after the last frame.
+  feed(900, 0);
+  assert.equal(clips.length, 0);
+  assert.equal(starts, 1);
+  assert.equal(ends, 1);
+  feed(70, 0.15); // Buffered onset before the next playback chunk.
+  feed(400, 0.5, true);
+  feed(500, 0.08);
+  feed(1000, 0);
+  assert.equal(clips.length, 1);
+  assert.ok(clips[0].every(sample => sample < 0.1));
 });

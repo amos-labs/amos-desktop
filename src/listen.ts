@@ -1,12 +1,5 @@
-// Hands-free listening. The microphone runs with the system's echo
-// cancellation, so AMOS's own voice is not heard as the person. A simple
-// level detector with a moving noise floor decides when someone starts and
-// stops talking:
-//   - start: louder than the floor for a moment -> `onSpeechStart` (the app
-//     uses it to stop AMOS talking, as a person would when interrupted);
-//   - stop: quiet for a while -> the clip, with a little lead-in, goes to
-//     `onClip` as 24 kHz mono signed-16 PCM.
-// Nothing is recorded between utterances.
+// Detect local speech, keeping a short lead-in, and submit each utterance
+// as 24 kHz mono PCM. Drop microphone input while speaker audio can echo.
 
 import { listMicrophones, matchMicrophone, type Microphone } from "./microphones.ts";
 
@@ -18,8 +11,8 @@ export type ListenerOptions = {
   onInput?: (name: string) => void;
   onClip: (pcm: Uint8Array) => void;
   onState: (state: ListenState) => void;
-  /** True while AMOS is speaking: it then takes a clearer voice to start. */
-  amosSpeaking: () => boolean;
+  /** Discard microphone samples while local reply audio could reach the input. */
+  suppressInput: () => boolean;
   /** The microphone level (0..1), a few times a second. */
   onLevel?: (level: number) => void;
   /** Something is wrong that the person should hear about. */
@@ -72,7 +65,6 @@ type GateEvents = {
   start: () => void;
   end: () => void;
   clip: (samples: Float32Array) => void;
-  strict: () => boolean;
 };
 
 /** The speech detector on its own, so it can be tested without a microphone. */
@@ -95,11 +87,14 @@ export class SpeechGate {
     this.events = events;
   }
 
-  feed(block: Float32Array): void {
+  feed(block: Float32Array, suppress = false): void {
+    if (suppress) {
+      if (this.speaking || this.lead.length) this.reset();
+      return;
+    }
     const ms = (block.length / this.rate) * 1000;
     const level = rms(block);
-    const strict = this.events.strict();
-    const threshold = Math.max(strict ? 0.035 : 0.012, this.floor * (strict ? 5 : 3));
+    const threshold = Math.max(0.012, this.floor * 3);
     const loud = level > threshold;
     if (!this.speaking) {
       // Do not learn the start of a sentence as room noise. Worklet blocks
@@ -148,15 +143,21 @@ export class SpeechGate {
     if (!this.speaking) return;
     const samples = join(this.clip);
     const enough = this.speechMs >= MIN_SPEECH_MS;
+    this.reset();
+    if (enough) this.events.clip(samples);
+  }
+
+  private reset(): void {
+    if (this.speaking) this.events.end();
     this.speaking = false;
+    this.lead = [];
+    this.leadMs = 0;
     this.clip = [];
     this.clipMs = 0;
     this.loudMs = 0;
     this.quietMs = 0;
     this.speechMs = 0;
     this.onsetGapMs = 0;
-    this.events.end();
-    if (enough) this.events.clip(samples);
   }
 }
 
@@ -247,7 +248,6 @@ export class Listener {
       },
       end: () => this.options.onState("listening"),
       clip: (samples) => this.options.onClip(toPcm24k(samples, context.sampleRate)),
-      strict: this.options.amosSpeaking,
     });
     let blocks = 0;
     let peak = 0;
@@ -262,7 +262,7 @@ export class Listener {
         lastLevel = now;
         this.options.onLevel?.(level);
       }
-      gate.feed(event.data);
+      gate.feed(event.data, this.options.suppressInput());
     };
     // If no sound arrives, say so instead of sitting there "listening".
     setTimeout(() => {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { speechAction } from "../src/officeVoice.ts";
+import { speechAction, VoiceFollowUp } from "../src/officeVoice.ts";
 import { VoicePlayer } from "../src/voice.ts";
 
 test("only addressed office speech becomes a message, and a name alone opens the next turn", () => {
@@ -39,4 +39,61 @@ test("late frames cannot restart an interrupted reply or mute a fresh session", 
   player.interrupted(0);
   assert.equal(player.speaking(),true);
   assert.equal(scheduled.length,2);
+});
+
+test("an invited reply opens one bounded follow-up after audible playback", () => {
+  const window = new VoiceFollowUp();
+  window.beginReply("typed");
+  window.finishReply("typed", 1000);
+  assert.equal(window.allows(1100), false);
+  window.expectReply();
+  window.beginReply("voice");
+  window.finishReply("stale", 2000);
+  assert.equal(window.allows(2100), false);
+  window.finishReply("voice", 10000);
+  assert.equal(window.allows(9999), false);
+  assert.equal(window.allows(10001), true);
+  assert.equal(window.allows(18001), false);
+  window.reset();
+  window.finishReply("voice", 20000);
+  assert.equal(window.allows(20001), false);
+});
+
+test("a question beginning while the separate wake clip is transcribing is eligible", () => {
+  const window = new VoiceFollowUp();
+  window.openAfterCue(100, 2200);
+  assert.equal(window.allows(99), false);
+  assert.equal(window.allows(1600), true);
+  assert.equal(window.allows(10201), false);
+});
+
+test("microphone protection follows scheduled sound, output latency and interrupted playback", t => {
+  let now = 10;
+  const original = Object.getOwnPropertyDescriptor(globalThis, "AudioContext");
+  class AudioClock {
+    get currentTime() { return now; }
+    outputLatency = 0.12;
+    baseLatency = 0.02;
+    createBuffer() { return { duration: 4, copyToChannel() {} }; }
+    createBufferSource() { return { start() {}, stop() {}, connect() {} }; }
+  }
+  Object.defineProperty(globalThis, "AudioContext", { configurable: true, value: AudioClock });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "AudioContext", original);
+    else Reflect.deleteProperty(globalThis, "AudioContext");
+  });
+  const player = new VoicePlayer();
+  const frame = { response_id: "speaker", generation: 1, index: 0, pcm: "AAA=" };
+  player.play(frame);
+  now = 14.3;
+  assert.equal(player.speaking(), false);
+  assert.equal(player.mayEcho(), true);
+  now = 14.6;
+  assert.equal(player.mayEcho(), false);
+  player.play({ ...frame, index: 1 });
+  now += 0.1;
+  player.discardReply();
+  assert.ok(player.echoRemainingMs() > 480 && player.echoRemainingMs() < 500);
+  now += 0.6;
+  assert.equal(player.mayEcho(), false);
 });
