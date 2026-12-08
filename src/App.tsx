@@ -10,6 +10,7 @@ import { VoicePlayer, type AudioFrame } from "./voice";
 import { Listener, type ListenState } from "./listen";
 import { SharedThread } from "./SharedThread";
 import type { SharedSession } from "./shared";
+import { listMicrophones, matchMicrophone, savedMicrophone, type Microphone } from "./microphones";
 import "./App.css";
 
 type Item =
@@ -36,6 +37,7 @@ function bytesLabel(bytes: number): string {
   return bytes > 1_000_000 ? `${(bytes / 1_000_000).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1000))} KB`;
 }
 
+const microphoneKey = "amos.desktop.microphone";
 const voiceKey = "amos.desktop.voice";
 
 export default function App() {
@@ -79,6 +81,13 @@ export default function App() {
   const player = useRef(new VoicePlayer());
   const seen = useRef(new Set<number>());
   const bottom = useRef<HTMLDivElement>(null);
+  const [microphone, setMicrophone] = useState(() => savedMicrophone(localStorage.getItem(microphoneKey)));
+  const [inputs, setInputs] = useState<Microphone[]>([]);
+  const [activeInput, setActiveInput] = useState("");
+  const [micFeedback, setMicFeedback] = useState("");
+  const [discovering, setDiscovering] = useState(false);
+  const discovery = useRef(0);
+  const selectedInput = matchMicrophone(microphone, inputs);
   const [listenState, setListenState] = useState<ListenState>("off");
   const listener = useRef<Listener | null>(null);
   const [level, setLevel] = useState(0);
@@ -327,17 +336,23 @@ export default function App() {
     clipQueue.current = clipQueue.current.then(async () => {
       try {
         if (!current()) return;
+        setMicFeedback("");
+        diag("mic: clip submitted");
         setTranscribing(true);
         const out = await invoke<{ heard: boolean; text?: string }>("transcribe_clip", pcm,
           { headers: { "x-amos-session": session } });
         if (!current()) return;
         if (!out.heard || !out.text) {
-          if (!onlyAddressed) add({ kind: "note", key: crypto.randomUUID(), text: "I didn’t catch that. Try again." });
+          diag("mic: no words recognized");
+          setMicFeedback("No words recognized. Try again or check your microphone.");
           return;
         }
         const action = speechAction(out.text, onlyAddressed && !followUp);
         switch (action.kind) {
-          case "ignore": return;
+          case "ignore":
+            diag("mic: wake phrase not recognized");
+            setMicFeedback("Speech detected. Say “Hey Amos” first or turn off the wake phrase.");
+            return;
           case "wake":
             wakeUntil.current = performance.now() + 8000;
             await interruptPlayback();
@@ -361,6 +376,7 @@ export default function App() {
             return;
           case "message":
             await invoke("send_event", { kind: "message.send", payload: { text: action.text }, expectedSession: session });
+            diag("mic: message sent");
             if (current()) add({ kind: "me", key: crypto.randomUUID(), text: action.text });
         }
       } catch (e) {
@@ -373,7 +389,7 @@ export default function App() {
         if (current()) setTranscribing(false);
       }
     });
-  }, [add, chooseVoice, interruptPlayback]);
+  }, [add, chooseVoice, interruptPlayback, diag]);
 
   useEffect(() => {
     listener.current = new Listener({
@@ -382,10 +398,11 @@ export default function App() {
         startedAfterCue.current = performance.now() < wakeUntil.current;
         if (!addressedRef.current) void interruptPlayback();
       },
+      onInput: setActiveInput,
       onClip: (pcm) => void sendSpoken(pcm),
       onState: (state) => {
         setListenState(state);
-        if (state === "off") setLevel(0);
+        if (state === "off") { setLevel(0); setActiveInput(""); }
         diag(`mic: state=${state}`);
       },
       amosSpeaking: () => player.current.speaking(),
@@ -397,6 +414,76 @@ export default function App() {
     return () => listener.current?.stop();
   }, [interruptPlayback, sendSpoken, add, diag]);
 
+  useEffect(() => {
+    if (view !== "conversation" || !signedIn || !navigator.mediaDevices?.enumerateDevices) return;
+    let revision = 0;
+    const refresh = () => {
+      const current = ++revision;
+      void listMicrophones().then(devices => { if (current === revision) setInputs(devices); }).catch(() => {});
+    };
+    refresh();
+    navigator.mediaDevices.addEventListener("devicechange", refresh);
+    return () => {
+      revision++;
+      navigator.mediaDevices.removeEventListener("devicechange", refresh);
+    };
+  }, [view, signedIn, activeInput]);
+
+  useEffect(() => () => { discovery.current++; }, [view, signedIn]);
+
+  async function discoverInputs() {
+    const attempt = ++discovery.current;
+    setDiscovering(true);
+    setMicFeedback("");
+    let probe: MediaStream | undefined;
+    try {
+      // Device names may be hidden until the user grants microphone access.
+      // Use this short-lived stream only to enumerate inputs.
+      if (!listener.current?.on) {
+        await invoke("request_microphone");
+        if (discovery.current !== attempt) return;
+        probe = await navigator.mediaDevices.getUserMedia({ audio: true });
+      }
+      if (discovery.current !== attempt) return;
+      const devices = await listMicrophones();
+      if (discovery.current !== attempt) return;
+      setInputs(devices);
+      if (!devices.length) setMicFeedback("The system did not list any microphones.");
+    } catch {
+      if (discovery.current === attempt) setMicFeedback("Could not list microphones. Check microphone permission and try again.");
+    } finally {
+      probe?.getTracks().forEach(track => track.stop());
+      setDiscovering(false);
+    }
+  }
+
+  async function startMic(device?: Microphone | null) {
+    wakeUntil.current = 0;
+    setMicFeedback("");
+    player.current.unlock();
+    try {
+      await listener.current?.start(device);
+    } catch (e) {
+      setMicFeedback(device
+        ? "Could not open the selected microphone. Refresh microphones or choose System default."
+        : "Could not open the system microphone. Check its connection and microphone permission.");
+      diag("mic: start failed " + (e instanceof Error ? e.name : "permission or device error"));
+    }
+  }
+
+  function chooseInput(id: string) {
+    const next = inputs.find(device => device.id === id) ?? null;
+    setMicrophone(next);
+    if (next) localStorage.setItem(microphoneKey, JSON.stringify(next));
+    else localStorage.removeItem(microphoneKey);
+    setMicFeedback("");
+    if (listener.current?.on) {
+      micEpoch.current++; setTranscribing(false);
+      listener.current.stop();
+      void startMic(next);
+    }
+  }
+
   async function toggleMic() {
     const mic = listener.current;
     if (!mic) return;
@@ -405,18 +492,7 @@ export default function App() {
       mic.stop();
       return;
     }
-    wakeUntil.current = 0;
-    player.current.unlock();
-    try {
-      await mic.start();
-    } catch (e) {
-      add({
-        kind: "note",
-        key: `mic-${Date.now()}`,
-        text: `The microphone is not available (${String(e)}). Check the microphone input and the microphone permission for AMOS.`,
-        error: true,
-      });
-    }
+    await startMic(selectedInput ?? microphone);
   }
 
   useEffect(() => {
@@ -694,6 +770,18 @@ export default function App() {
       </section>
 
       <section className="voice-bar" aria-label="Hands-free voice">
+        <div className="microphone-settings">
+          <label htmlFor="microphone-input">Microphone</label>
+          <select id="microphone-input" value={selectedInput?.id ?? microphone?.id ?? ""}
+            disabled={discovering} onChange={event => chooseInput(event.target.value)}>
+            <option value="">System default</option>
+            {microphone && !selectedInput && <option value={microphone.id}>{microphone.label || "Saved microphone"} (saved)</option>}
+            {inputs.map((device, index) => <option key={device.id} value={device.id}>{device.label || `Microphone ${index + 1}`}</option>)}
+          </select>
+          <button className="quiet" disabled={discovering || listenState === "opening"} onClick={discoverInputs}>
+            {discovering ? "Finding microphones…" : "Refresh microphones"}
+          </button>
+        </div>
         <div className="voice-speed">
           <label htmlFor="voice-speed">Speaking speed · {conversationRate.toFixed(2)}×</label>
           <input id="voice-speed" type="range" min="0.75" max="1.5" step="0.05" value={conversationRate}
@@ -709,6 +797,8 @@ export default function App() {
         </div>
         <div>
           <strong role="status">{listenState === "opening" ? "Opening microphone…" : listenState === "off" ? "Microphone off" : listenState === "hearing" ? "Hearing you…" : transcribing ? "Transcribing…" : addressed ? "Listening for “Hey AMOS”" : "Listening"}</strong>
+          {activeInput && <p>Using {activeInput}</p>}
+          {micFeedback && <p role="status">{micFeedback}</p>}
           <p>{listenState === "off" ? "Start Talk to use your microphone." : "AMOS transcribes detected speech while Talk is on. Say “AMOS, stop listening” to end."}</p>
         </div>
         <label><input type="checkbox" checked={addressed} onChange={e => {
@@ -720,7 +810,7 @@ export default function App() {
         <button
           className={`mic ${listenState}`}
           onClick={toggleMic}
-          disabled={!live && listenState === "off"}
+          disabled={discovering || (!live && listenState === "off")}
           title={listenState === "off" ? "Talk to AMOS hands-free" : "Stop listening"}
           aria-pressed={listenState !== "off"}
         >
