@@ -153,6 +153,13 @@ try {
   await evaluate("button('Talk to AMOS').click()");
   await waitFor(() => evaluate("!!window.say && !!button('Stop listening') && document.body.textContent.includes('Listening for')"));
   assert.equal(await evaluate("openVoice"), "Amos");
+  assert.equal(await evaluate("document.querySelector('#voice-speed').value"), "1.15");
+  await evaluate(`{
+    const slider = document.querySelector('#voice-speed');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(slider, '0.9');
+    slider.dispatchEvent(new Event('input', {bubbles:true}));
+  }`);
+  await waitFor(() => evaluate("localStorage.getItem('amos.desktop.speech-rate') === '0.9'"));
   await evaluate("say('this is a conversation with a colleague')");
   await waitFor(() => evaluate("window.clipCount === 1"));
   assert.equal(await evaluate("voiceEvents.some(e=>e.kind==='message.send')"),false);
@@ -160,6 +167,9 @@ try {
   await waitFor(() => evaluate("voiceEvents.some(e=>e.kind==='message.send' && e.payload.text==='what is next?')"));
   await evaluate("say('Amos, switch to Bella')");
   await waitFor(() => evaluate(`document.querySelector('[aria-label="Assistant voice"]').value === 'af_bella'`));
+  assert.equal(await evaluate("document.querySelector('#voice-speed').value"), "0.9");
+  await evaluate("button('Use voice default').click()");
+  await waitFor(() => evaluate("document.querySelector('#voice-speed').value === '1'"));
   await evaluate("say('Amos, stop listening')");
   await waitFor(() => evaluate("micStream.getTracks().every(t=>t.readyState==='ended') && !!button('Talk')"));
   await evaluate("button('Home').click();");
