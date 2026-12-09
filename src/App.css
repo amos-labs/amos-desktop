@@ -53,7 +53,6 @@ select {
 .welcome { max-width: 380px; text-align: center; }
 .welcome h1 { font-size: 34px; margin: 0 0 8px; letter-spacing: -0.02em; }
 .welcome .primary { padding: 10px 28px; margin: 16px 0; }
-.launch-actions { display: flex; flex-direction: column; align-items: stretch; }
 .fine { color: var(--muted); font-size: 13px; }
 
 .app { height: 100vh; display: flex; flex-direction: column; }
@@ -132,9 +131,8 @@ button.mic { position: relative; overflow: hidden; }
 .home-panel { width: min(100%, 420px); padding: 28px; border: 1px solid var(--line); border-radius: 18px; background: var(--surface); }
 .home-panel h1 { text-align: left; }
 .home-panel p { text-align: left; color: var(--muted); }
-.home-panel .launch-actions { gap: 8px; }
-.home-panel .launch-actions button { min-height: 42px; }
-.home-panel .primary { margin: 4px 0; }
+.home-panel .mode-tabs { gap: 8px; }
+.home-panel .mode-tabs button { flex: 1; min-height: 42px; }
 .voice-bar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; padding: 10px 16px; border-top: 1px solid var(--line); }
 .voice-bar p { margin: 0; font-size: 13px; color: var(--muted); }
 .microphone-settings select { max-width: min(21rem, 70vw); }
