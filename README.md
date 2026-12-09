@@ -41,7 +41,7 @@ The current client requires the AMOS companion API for sign-in, speech and conve
 
 ## Hands-free in the office
 
-Choose **Talk to AMOS** and sign in if prompted. Leave the app open while using other applications. The microphone indicator shows when listening starts. AMOS transcribes detected speech on the hosted service. With **Start with “Hey AMOS”** enabled, say “Hey AMOS, what’s next?” or say “Hey AMOS,” wait for the tone, then speak. After Amos finishes an invited reply, you have eight seconds to start a follow-up without repeating its name. After a pause, use the wake phrase again. Turn the checkbox off for continuous conversation. **Stop listening** or “AMOS, stop listening” closes the microphone.
+Choose **Home**, **Work**, or **Coding** and sign in if prompted. Type in the conversation or select **Talk** to turn on the microphone. You can switch between typing and speaking in the same conversation. Leave the app open while using other applications. The microphone indicator shows when listening starts. AMOS transcribes detected speech on the hosted service. With **Start with “Hey AMOS”** enabled, say “Hey AMOS, what’s next?” or say “Hey AMOS,” wait for the tone, then speak. After Amos finishes an invited reply, you have eight seconds to start a follow-up without repeating its name. After a pause, use the wake phrase again. Turn the checkbox off for continuous conversation. **Stop listening** or “AMOS, stop listening” closes the microphone.
 
 Choose **Microphone** in the conversation to use the system default or a specific input, such as a USB webcam. **Refresh microphones** reveals device names when permission is needed. While Talk is on, the app shows the active input. The choice is saved on this computer.
 

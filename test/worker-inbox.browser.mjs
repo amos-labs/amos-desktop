@@ -97,7 +97,7 @@ try {
         window.clipCount = (window.clipCount || 0) + 1;
         return {heard:true,text:window.words};
       }
-      if (cmd === "auth_status") return {signed_in:true};
+      if (cmd === "auth_status") { window.authChecked = true; return {signed_in:!sessionStorage.getItem("signedOut")}; }
       if (cmd === "start_conversation") {
         if (!["company","personal","coding"].includes(args.shared)) throw Error("wrong stream");
         const id = "session-" + Object.keys(window.streams).length;
@@ -156,8 +156,26 @@ try {
     await waitFor(() => evaluate("typeof button !== 'undefined' && !!button('Coding')"));
     await evaluate("button('Coding').click()");
   }
-  await waitFor(() => evaluate("!!window.button && !!button('Talk to AMOS')"));
-  await evaluate("button('Talk to AMOS').click()");
+  const waitForLauncher = () => waitFor(() => evaluate("document.querySelector('.home-panel nav') !== null"));
+  for (const [mode, stream] of [["Coding", "coding"], ["Work", "company"], ["Home", "personal"]]) {
+    await waitForLauncher();
+    assert.deepEqual(await evaluate("[...document.querySelectorAll('button')].map(b => b.textContent)"), ["Home", "Work", "Coding"]);
+    assert.equal(await evaluate("!!window.authChecked || !!window.micStream"), false);
+    await evaluate(`button(${JSON.stringify(mode)}).click()`);
+    const selector = mode === "Coding" ? ".coding-conversation input" : "footer textarea";
+    await waitFor(() => evaluate(`document.querySelector('${selector}')?.disabled === false && button('Talk')?.disabled === false`));
+    assert.equal(await evaluate("lastShared"), stream);
+    assert.equal(await evaluate("!!window.micStream"), false);
+    await evaluate(`{
+      const field = document.querySelector('${selector}');
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), 'value').set.call(field, 'Typed turn');
+      field.dispatchEvent(new Event('input', {bubbles:true}));
+      button('Send').click();
+    }`);
+    await waitFor(() => evaluate(`voiceEvents.some(e => e.kind === 'message.send' && e.payload.text === 'Typed turn' && streams[e.expectedSession] === '${stream}')`));
+    if (mode !== "Home") await request("Page.reload", {});
+  }
+  await evaluate("button('Talk').click()");
   await waitFor(() => evaluate("!!window.say && !!button('Stop listening') && document.body.textContent.includes('Listening for')"));
   assert.equal(await evaluate("openVoice"), "Amos");
   assert.equal(await evaluate("document.querySelector('#voice-speed').value"), "1.15");
@@ -176,7 +194,7 @@ try {
   assert.equal(await evaluate("document.querySelector('.reply li em').textContent"), "Coverage");
   await evaluate("say('this is a conversation with a colleague')");
   await waitFor(() => evaluate("window.clipCount === 1"));
-  assert.equal(await evaluate("voiceEvents.some(e=>e.kind==='message.send')"),false);
+  assert.deepEqual(await evaluate("voiceEvents.filter(e => e.kind === 'message.send').map(e => e.payload.text)"), ["Typed turn"]);
   await evaluate("say('Hey AMOS, what is next?')");
   await waitFor(() => evaluate("voiceEvents.some(e=>e.kind==='message.send' && e.payload.text==='what is next?')"));
   await evaluate(`{
@@ -249,6 +267,13 @@ try {
   await waitFor(() => evaluate("!!button('Sign in')"));
   assert.equal(await evaluate("document.body.textContent.includes('Tuesday')"),false);
   console.log("Shared conversation rendered its amendment and running job, applied forget, and cleared on revocation.");
+  await evaluate("sessionStorage.setItem('signedOut','1')");
+  await request("Page.reload", {});
+  await waitForLauncher();
+  await openCoding();
+  await waitFor(() => evaluate("!!button('Sign in to chat') && !!document.querySelector('#coding-task')"));
+  assert.equal(await evaluate("Object.keys(streams).length"), 0);
+  console.log("Each mode opens directly with text and voice available. Signed-out Coding retains the local workspace.");
 } finally {
   ws?.close();
   chrome.kill();

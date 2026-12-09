@@ -547,13 +547,6 @@ export default function App() {
     }
   }, [connection, busy, view]);
 
-  function talkFromHome() {
-    pendingTalk.current = true;
-    setSpeak(true);
-    player.unlock();
-    void openConversation("personal");
-  }
-
   async function sendText(text: string) {
     const trimmed = text.trim();
     const session = activeSession.current;
@@ -623,8 +616,7 @@ export default function App() {
 
   function openCoding() {
     setCodingOpened(true);
-    if (signedIn) void openConversation("coding", "coding");
-    else setView("coding");
+    void openConversation("coding", "coding");
   }
 
   function selectMode(mode: "coding" | "work" | "home") {
@@ -633,25 +625,15 @@ export default function App() {
   }
   navigateByVoice.current = selectMode;
 
-  function toggleUniversalMic() {
-    if (listener.current?.on || (signedIn && activeSession.current && connection === "open")) {
-      void toggleMic();
-    } else {
-      pendingTalk.current = true;
-      player.unlock();
-      void openConversation(view === "coding" ? "coding" : stream, view === "coding" ? "coding" : "conversation");
-    }
-  }
-
   const nav = <nav aria-label="Desktop mode" className="mode-tabs">
     {(["home", "work", "coding"] as const).map(mode =>
-      <button key={mode} disabled={busy} aria-pressed={mode === (view === "coding" ? "coding" : stream === "company" ? "work" : "home")}
+      <button key={mode} disabled={busy} aria-pressed={view !== "launch" && mode === (view === "coding" ? "coding" : stream === "company" ? "work" : "home")}
         onClick={() => selectMode(mode)}>{mode[0].toUpperCase() + mode.slice(1)}</button>)}
   </nav>;
   const micButton = <button
           className={`mic ${listenState}`}
-          onClick={toggleUniversalMic}
-          disabled={discovering || busy}
+          onClick={() => void toggleMic()}
+          disabled={discovering || busy || (!listener.current?.on && connection !== "open")}
           title={listenState === "off" ? "Talk to AMOS hands-free" : "Stop listening"}
           aria-pressed={listenState !== "off"}
         >
@@ -805,17 +787,17 @@ export default function App() {
   );
   const codingPage = codingOpened && <main className="app" hidden={view !== "coding"}>
     {view === "coding" && <header>{nav}{micButton}</header>}
-    {view === "coding" && hostedRequest > 0 && signedIn === false && <button onClick={signIn} disabled={busy}>Sign in to use voice</button>}
     {error && <p className="error" role="alert">{error}</p>}
     <Coding task={codingDraft} setTask={setCodingDraft} />
     {view === "coding" && <details className="coding-conversation" open><summary>Coding conversation</summary>
-      {shared && stream === "coding" ? <>
+      {signedIn ? <>
         {conversationLog}
         <form onSubmit={event => {event.preventDefault(); void submit();}}>
-          <input aria-label="Message AMOS in Coding" value={draft} onChange={e => setDraft(e.target.value)} />
+          <input aria-label="Message AMOS in Coding" disabled={!live} value={draft} onChange={e => setDraft(e.target.value)} />
           <button disabled={!draft.trim() || connection !== "open"}>Send</button>
         </form>
-      </> : <button disabled={busy} onClick={() => void openConversation("coding", "coding")}>Open coding conversation</button>}
+      </> : signedIn === false ? <button disabled={busy} onClick={signIn}>Sign in to chat</button>
+        : busy ? <p>Connecting…</p> : <button onClick={openCoding}>Try again</button>}
     </details>}
     {view === "coding" && <details className="coding-voice"><summary>Voice · {listenState === "off" ? "microphone off" : listeningHint || listenState}</summary>
       {voiceSettings}
@@ -829,12 +811,8 @@ export default function App() {
   function conversationPage() {
     if (view === "coding") return null;
     if (view === "launch") return <main className="center">
-      <div className="welcome home-panel"><h1>AMOS</h1>{nav}
-        <div className="launch-actions">
-          <button className="primary" onClick={talkFromHome}>Talk to AMOS</button>
-          <button onClick={() => void openConversation("personal")}>Text conversation</button>
-        </div>
-        <p className="fine">AMOS can recall your Home, Work, and Coding conversations in this account. Talk transcribes speech while the microphone is on. Local coding also works offline.</p>
+      <div className="welcome home-panel"><h1>Choose a mode</h1>{nav}
+        <p className="fine">AMOS can recall your conversations across all three modes in this account.</p>
       </div>
     </main>;
 
@@ -842,7 +820,7 @@ export default function App() {
       <p>{busy ? "Opening hosted conversation…" : "Hosted conversation could not be opened."}</p>
       {error && <p className="error">{error}</p>}
       {!busy && <button onClick={() => void openConversation(stream)}>Try again</button>}
-      <button onClick={() => { pendingTalk.current = false; setView("launch"); }}>Home</button>
+      <button onClick={() => { pendingTalk.current = false; setView("launch"); }}>Choose mode</button>
       <button onClick={openCoding}>Coding</button>
     </div></main>;
 
@@ -856,7 +834,7 @@ export default function App() {
               {busy ? "Finish signing in in your browser…" : "Sign in"}
             </button>
             <button onClick={openCoding}>Coding · no cloud sign-in needed</button>
-            <button onClick={() => { pendingTalk.current = false; setView("launch"); }}>Home</button>
+            <button onClick={() => { pendingTalk.current = false; setView("launch"); }}>Choose mode</button>
             {error && <p className="error">{error}</p>}
             <p className="fine">
               Signing in also sets up this computer to approve steps for you. The approval key stays on this
