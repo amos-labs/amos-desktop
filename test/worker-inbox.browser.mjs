@@ -75,6 +75,7 @@ try {
     const callbacks = [];
     const events = new Map();
     window.voiceEvents = [];
+    window.streams = {};
     window.emit = (event, payload) => callbacks[events.get(event)]?.({event, payload});
     navigator.mediaDevices.getUserMedia = async () => {
       const context = new AudioContext();
@@ -92,31 +93,36 @@ try {
       if (cmd === "plugin:event|listen") { events.set(args.event, args.handler); return args.handler; }
       if (cmd === "send_event") { window.voiceEvents.push(args); return; }
       if (cmd === "transcribe_clip") {
-        if (args.byteLength < 16000 || options.headers["x-amos-session"] !== "office") throw Error("Invalid microphone clip or session");
+        if (args.byteLength < 16000 || !window.streams[options.headers["x-amos-session"]]) throw Error("Invalid microphone clip or session");
         window.clipCount = (window.clipCount || 0) + 1;
         return {heard:true,text:window.words};
       }
       if (cmd === "auth_status") return {signed_in:true};
       if (cmd === "start_conversation") {
-        if (!args.shared) {
-          window.openVoice = args.voice;
-          setTimeout(() => window.emit("amos-connection", {session_id:"office", state:"open"}), 20);
-          return {session_id:"office"};
-        }
-        if (args.shared !== "company") throw Error("wrong stream");
-        return {session_id:"session",tenant_id:"test-company",continuity_id:"shared"};
+        if (!["company","personal","coding"].includes(args.shared)) throw Error("wrong stream");
+        const id = "session-" + Object.keys(window.streams).length;
+        window.streams[id] = args.shared;
+        window.openVoice = args.voice;
+        window.lastShared = args.shared;
+        setTimeout(() => window.emit("amos-connection", {session_id:id, state:"open"}), 20);
+        return {session_id:id,tenant_id:"test-company",continuity_id:"shared-"+args.shared};
       }
       if (cmd === "shared_history") {
         if (sessionStorage.getItem("revoked")) throw Error("Membership unavailable (HTTP 403)");
-        const messages = [{seq:1,event:{event_id:"a",kind:"user",text:"Friday",conversation_id:"shared"}},
-          {seq:2,event:{event_id:"b",kind:"user",supersedes:"a",text:"Change the deadline to Tuesday",conversation_id:"shared"}}];
-        messages.push({seq:3,event:{event_id:"reply",kind:"assistant",text:"**Shared summary**",conversation_id:"shared"}});
-        if (sessionStorage.getItem("forgot")) messages.push({seq:4,event:{event_id:"f",kind:"forget",target:"a",conversation_id:"shared"}});
+        const stream = window.streams[args.session];
+        if (stream !== "company") {
+          const events = stream === "personal" && window.homeReply ? [{seq:1,event:{event_id:"home-reply",kind:"assistant",text:window.homeReply,conversation_id:"shared-personal"}}] : [];
+          return {events:events.filter(e => e.seq>args.after),more:false};
+        }
+        const messages = [{seq:1,event:{event_id:"a",kind:"user",text:"Friday",conversation_id:"shared-company"}},
+          {seq:2,event:{event_id:"b",kind:"user",supersedes:"a",text:"Change the deadline to Tuesday",conversation_id:"shared-company"}}];
+        messages.push({seq:3,event:{event_id:"reply",kind:"assistant",text:"**Shared summary**",conversation_id:"shared-company"}});
+        if (sessionStorage.getItem("forgot")) messages.push({seq:4,event:{event_id:"f",kind:"forget",target:"a",conversation_id:"shared-company"}});
         return {events:messages.filter(e=>e.seq>args.after),more:false};
       }
       if (cmd === "shared_jobs") return {jobs:[{device_id:"desktop",job_id:"original-job",title:"Tuesday draft",status:"running",reported_at:"2026-12-02T12:00:00Z"}]};
       if (cmd === "forget_shared_message") {
-        if (args.target !== "a" || args.session !== "session") throw Error("wrong forget target");
+        if (args.target !== "a" || window.streams[args.session] !== "company") throw Error("wrong forget target");
         sessionStorage.setItem("forgot","1");
         return;
       }
@@ -162,7 +168,7 @@ try {
   }`);
   await waitFor(() => evaluate("localStorage.getItem('amos.desktop.speech-rate') === '0.9'"));
   const markdown = "## Financial picture\n\n- **125 records** on file\n- *Coverage* is partial";
-  await evaluate(`emit("amos-event", { type:"response.begin", payload:{response_id:"example"} });
+  await evaluate(`window.homeReply = ${JSON.stringify(markdown)}; emit("amos-event", { type:"response.begin", payload:{response_id:"example"} });
     emit("amos-event", { type:"response.text.delta", payload:{response_id:"example",text:${JSON.stringify(markdown)}} });
     emit("amos-event", { type:"response.done", payload:{response_id:"example",status:"completed"} });`);
   await waitFor(() => evaluate("document.querySelector('.reply h4')?.textContent === 'Financial picture'"));
@@ -189,12 +195,20 @@ try {
   const interruption = await evaluate("voiceEvents.filter(e => e.kind === 'playback.interrupted')");
   assert.equal(interruption.length, 1);
   assert.equal(interruption[0].payload.response_id, "reply-to-interrupt");
-  assert.equal(interruption[0].expectedSession, "office");
+  assert.equal(await evaluate(`streams[${JSON.stringify(interruption[0].expectedSession)}]`), "personal");
   await evaluate("say('Amos, switch to Bella')");
   await waitFor(() => evaluate(`document.querySelector('[aria-label="Assistant voice"]').value === 'af_bella'`));
   assert.equal(await evaluate("document.querySelector('#voice-speed').value"), "0.9");
   await evaluate("button('Use voice default').click()");
   await waitFor(() => evaluate("document.querySelector('#voice-speed').value === '1'"));
+  await evaluate("button('Coding').click()");
+  await waitFor(() => evaluate("window.lastShared === 'coding' && !!document.querySelector('#coding-task') && !!button('Stop listening')"));
+  await evaluate("say('Amos, draft a coding task: Open the test project')");
+  await waitFor(() => evaluate("document.querySelector('#coding-task').value === 'Open the test project'"));
+  await evaluate("say('Amos, switch to work mode')");
+  await waitFor(() => evaluate("window.lastShared === 'company' && !!button('Stop listening')"));
+  await evaluate("say('Hey Amos, switch to home mode')");
+  await waitFor(() => evaluate("window.lastShared === 'personal' && !!button('Stop listening')"));
   await evaluate("say('Amos, stop listening')");
   await waitFor(() => evaluate("micStream.getTracks().every(t=>t.readyState==='ended') && !!button('Talk')"));
   await evaluate("button('Home').click();");
@@ -222,8 +236,8 @@ try {
   await waitFor(() => evaluate("document.querySelector('.worker-history .coding-summary')?.textContent === 'rows'"));
   console.log("Worker inbox rendered, rejected a double submit and stale poll, and restored answered history on reopening.");
   await request("Page.reload", {});
-  await waitFor(() => evaluate("!!button('Continue company conversation')"));
-  await evaluate("button('Continue company conversation').click()");
+  await waitFor(() => evaluate("!!button('Work')"));
+  await evaluate("button('Work').click()");
   await waitFor(() => evaluate("document.body.innerText.includes('Change the deadline to Tuesday')"));
   assert.ok(await evaluate("document.body.textContent.includes('Amends an earlier message') && document.body.textContent.includes('Tuesday draft')"));
   assert.equal(await evaluate("document.querySelector('.reply strong').textContent"), "Shared summary");

@@ -43,8 +43,10 @@ const voiceKey = "amos.desktop.voice";
 export default function App() {
   // Never restore hosted access from a remembered view or during app startup.
   const [view, setView] = useState<"launch" | "conversation" | "coding">("launch");
-  const viewRef = useRef(view);
-  viewRef.current = view;
+  const [hostedRequest, setHostedRequest] = useState(0);
+  const sessionRevision = useRef(0);
+  const navigateByVoice = useRef<(mode: "home" | "work" | "coding") => void>(() => {});
+
   const [signedIn, setSignedIn] = useState<boolean | null>(null);
   const restoreHosted = useRef(hostedRestore(() => invoke<{ signed_in: boolean }>("auth_status")));
   const [busy, setBusy] = useState(false);
@@ -66,6 +68,7 @@ export default function App() {
   const [addressed, setAddressed] = useState(() => localStorage.getItem("amos.desktop.addressed") !== "false");
   const addressedRef = useRef(addressed);
   addressedRef.current = addressed;
+  const [codingOpened, setCodingOpened] = useState(false);
   const [codingDraft, setCodingDraft] = useState("");
   const pendingTalk = useRef(false);
   const micEpoch = useRef(0);
@@ -95,7 +98,7 @@ export default function App() {
   const listener = useRef<Listener | null>(null);
   const [level, setLevel] = useState(0);
   const autoStarted = useRef(false);
-  const [stream, setStream] = useState<"company" | "personal" | null>(null);
+  const [stream, setStream] = useState<"company" | "personal" | "coding" | null>(null);
   const [shared, setShared] = useState<SharedSession | null>(null);
   const retired = useRef(new Set<string>());
   const activeSession = useRef("");
@@ -108,6 +111,8 @@ export default function App() {
       void invoke("close_conversation", {session}).catch(() => undefined);
     }
     activeSession.current = "";
+    sessionRevision.current++;
+    setCodingDraft(""); setCodingOpened(false); setView("conversation");
     setReplying(false);
     micEpoch.current++; pendingTalk.current = false; setTranscribing(false);
     listener.current?.stop(); player.stop();
@@ -150,7 +155,7 @@ export default function App() {
           update(p.response_id, (item) => (item.kind === "reply" ? { ...item, status: p.status } : item));
           break;
         case "response.audio":
-          if (speakRef.current && viewRef.current === "conversation") player.play(p as AudioFrame, rateRef.current);
+          if (speakRef.current) player.play(p as AudioFrame, rateRef.current);
           break;
         case "response.audio.done":
           followUps.current.finishReply(p.response_id, performance.now() + player.echoRemainingMs());
@@ -225,13 +230,24 @@ export default function App() {
     }
   }
 
-  async function openConversation(kind: "company" | "personal" | null = null) {
+  async function openConversation(kind: "company" | "personal" | "coding" | null = null, destination: typeof view = "conversation") {
+    if (busy) return;
+    setView(destination);
+    if (activeSession.current && stream === kind && signedIn && connection === "open") return;
+    sessionRevision.current++;
+    if (listener.current?.on) pendingTalk.current = true;
+    micEpoch.current++;
+    listener.current?.stop();
+    if (activeSession.current) retired.current.add(activeSession.current);
+    activeSession.current = "";
+    player.resetSession();
+    setConnection("idle");
+    setHostedRequest(n => n + 1);
     autoStarted.current = false;
     clearAfter.current = 0;
     recordCursor(0);
     setStream(kind);
     setDraft(""); setShared(null); setItems([]);
-    setView("conversation");
     if (signedIn !== null) return;
     setBusy(true);
     setError(null);
@@ -255,6 +271,7 @@ export default function App() {
   }
 
   async function startConversation(chosen: "included" | "frontier" = model) {
+    const revision = ++sessionRevision.current;
     setBusy(true);
     setError(null);
     player.unlock();
@@ -262,13 +279,20 @@ export default function App() {
     try {
       if (activeSession.current) retired.current.add(activeSession.current);
       listener.current?.stop();
+      activeSession.current = "";
       player.resetSession();
       seen.current = new Set();
       setItems([]); setShared(null); setReplying(false); setConnection("connecting");
       const session = await invoke<SharedSession>("start_conversation", { model: chosen, speak, voice, shared: stream, clearAfter: clearAfter.current, expectedConversation: shared?.continuity_id });
+      if (revision !== sessionRevision.current) {
+        retired.current.add(session.session_id);
+        void invoke("close_conversation", {session: session.session_id}).catch(() => undefined);
+        return;
+      }
       activeSession.current = session.session_id;
       if (stream) setShared(session);
     } catch (e) {
+      if (revision !== sessionRevision.current) return;
       setConnection("idle");
       if (/Sign-in unavailable|Membership unavailable/.test(String(e))) revoke();
       setError(String(e));
@@ -279,15 +303,16 @@ export default function App() {
 
   // Restore and conversation creation follow an explicit hosted choice this launch.
   useEffect(() => {
-    if (view === "conversation" && signedIn && !autoStarted.current) {
+    if (hostedRequest && signedIn && !autoStarted.current) {
       autoStarted.current = true;
       void startConversation();
     }
     if (!signedIn) autoStarted.current = false;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [signedIn, view]);
+  }, [signedIn, hostedRequest]);
 
   async function chooseModel(next: "included" | "frontier") {
+    if (listener.current?.on) pendingTalk.current = true;
     setModel(next);
     await startConversation(next);
   }
@@ -378,12 +403,14 @@ export default function App() {
           case "voice":
             if (await chooseVoice(action.voice)) player.cue();
             return;
+          case "home":
+          case "work":
+            navigateByVoice.current(action.kind);
+            return;
           case "coding":
           case "codingDraft":
-            micEpoch.current++;
-            listener.current?.stop(); player.stop(); setTranscribing(false);
             if (action.kind === "codingDraft") setCodingDraft(action.text);
-            setView("coding");
+            navigateByVoice.current("coding");
             return;
           case "message":
             if (onlyAddressed) followUps.current.expectReply();
@@ -433,7 +460,7 @@ export default function App() {
   }, [sendSpoken, add, diag]);
 
   useEffect(() => {
-    if (view !== "conversation" || !signedIn || !navigator.mediaDevices?.enumerateDevices) return;
+    if (!signedIn || !navigator.mediaDevices?.enumerateDevices) return;
     let revision = 0;
     const refresh = () => {
       const current = ++revision;
@@ -445,9 +472,9 @@ export default function App() {
       revision++;
       navigator.mediaDevices.removeEventListener("devicechange", refresh);
     };
-  }, [view, signedIn, activeInput]);
+  }, [signedIn, activeInput]);
 
-  useEffect(() => () => { discovery.current++; }, [view, signedIn]);
+  useEffect(() => () => { discovery.current++; }, [signedIn]);
 
   async function discoverInputs() {
     const attempt = ++discovery.current;
@@ -514,7 +541,7 @@ export default function App() {
   }
 
   useEffect(() => {
-    if (pendingTalk.current && view === "conversation" && connection === "open" && !busy && activeSession.current) {
+    if (pendingTalk.current && connection === "open" && !busy && activeSession.current) {
       pendingTalk.current = false;
       if (!listener.current?.on) void toggleMic();
     }
@@ -524,17 +551,18 @@ export default function App() {
     pendingTalk.current = true;
     setSpeak(true);
     player.unlock();
-    void openConversation();
+    void openConversation("personal");
   }
 
   async function sendText(text: string) {
     const trimmed = text.trim();
-    if (!trimmed) return;
+    const session = activeSession.current;
+    if (!trimmed || !session) return;
     followUps.current.reset();
     player.unlock();
     await interruptPlayback();
     add({ kind: "me", key: `me-${Date.now()}`, text: trimmed });
-    await invoke("send_event", { kind: "message.send", payload: { text: trimmed } });
+    await invoke("send_event", { kind: "message.send", expectedSession: session, payload: { text: trimmed } });
   }
 
   async function submit() {
@@ -594,100 +622,85 @@ export default function App() {
   }
 
   function openCoding() {
-    pendingTalk.current = false; micEpoch.current++; setTranscribing(false);
-    listener.current?.stop();
-    player.stop();
-    setView("coding");
+    setCodingOpened(true);
+    if (signedIn) void openConversation("coding", "coding");
+    else setView("coding");
   }
 
-  if (view === "coding") return <Coding initialTask={codingDraft} onTaskChange={setCodingDraft} onBack={() => setView("launch")} />;
+  function selectMode(mode: "coding" | "work" | "home") {
+    if (mode === "coding") openCoding();
+    else void openConversation(mode === "work" ? "company" : "personal");
+  }
+  navigateByVoice.current = selectMode;
 
-  if (view === "launch") return (
-    <main className="center">
-      <div className="welcome home-panel">
-        <h1>AMOS</h1>
-        <p>Talk hands-free, continue a conversation, or work on a repository.</p>
-        <div className="launch-actions">
-          <button className="primary" onClick={talkFromHome}>Talk to AMOS</button>
-          <button onClick={openCoding}>Coding</button>
-          <button onClick={() => void openConversation("company")}>Continue company conversation</button>
-          <button onClick={() => void openConversation("personal")}>Continue personal conversation</button>
-          <button onClick={() => void openConversation()}>Text conversation</button>
-        </div>
-        <p className="fine">Talk sends detected speech to AMOS for transcription until you stop listening. Local coding works without signing in.</p>
-      </div>
-    </main>
-  );
+  function toggleUniversalMic() {
+    if (listener.current?.on || (signedIn && activeSession.current && connection === "open")) {
+      void toggleMic();
+    } else {
+      pendingTalk.current = true;
+      player.unlock();
+      void openConversation(view === "coding" ? "coding" : stream, view === "coding" ? "coding" : "conversation");
+    }
+  }
 
-  if (signedIn === null) return <main className="center"><div className="welcome">
-    <p>{busy ? "Opening hosted conversation…" : "Hosted conversation could not be opened."}</p>
-    {error && <p className="error">{error}</p>}
-    {!busy && <button onClick={() => void openConversation(stream)}>Try again</button>}
-    <button onClick={() => { pendingTalk.current = false; setView("launch"); }}>Home</button>
-    <button onClick={openCoding}>Coding</button>
-  </div></main>;
-
-  if (!signedIn) {
-    return (
-      <main className="center">
-        <div className="welcome">
-          <h1>AMOS</h1>
-          <p>Your right hand for running the company. Sign in to talk, or start a local coding job.</p>
-          <button className="primary" disabled={busy} onClick={signIn}>
-            {busy ? "Finish signing in in your browser…" : "Sign in"}
+  const nav = <nav aria-label="Desktop mode" className="mode-tabs">
+    {(["home", "work", "coding"] as const).map(mode =>
+      <button key={mode} disabled={busy} aria-pressed={mode === (view === "coding" ? "coding" : stream === "company" ? "work" : "home")}
+        onClick={() => selectMode(mode)}>{mode[0].toUpperCase() + mode.slice(1)}</button>)}
+  </nav>;
+  const micButton = <button
+          className={`mic ${listenState}`}
+          onClick={toggleUniversalMic}
+          disabled={discovering || busy}
+          title={listenState === "off" ? "Talk to AMOS hands-free" : "Stop listening"}
+          aria-pressed={listenState !== "off"}
+        >
+          {listenState === "off" ? "Talk" : "Stop listening"}
+          {listenState !== "off" && (
+            <span className="level" aria-hidden="true">
+              <span style={{ width: `${Math.min(100, Math.round(level * 1200))}%` }} />
+            </span>
+          )}
+        </button>;
+  const voiceSettings = <section className="voice-bar" aria-label="Hands-free voice">
+        <div className="microphone-settings">
+          <label htmlFor="microphone-input">Microphone</label>
+          <select id="microphone-input" value={selectedInput?.id ?? microphone?.id ?? ""}
+            disabled={discovering} onChange={event => chooseInput(event.target.value)}>
+            <option value="">System default</option>
+            {microphone && !selectedInput && <option value={microphone.id}>{microphone.label || "Saved microphone"} (saved)</option>}
+            {inputs.map((device, index) => <option key={device.id} value={device.id}>{device.label || `Microphone ${index + 1}`}</option>)}
+          </select>
+          <button className="quiet" disabled={discovering || listenState === "opening"} onClick={discoverInputs}>
+            {discovering ? "Finding microphones…" : "Refresh microphones"}
           </button>
-          <button onClick={openCoding}>Coding · no cloud sign-in needed</button>
-          <button onClick={() => { pendingTalk.current = false; setView("launch"); }}>Home</button>
-          {error && <p className="error">{error}</p>}
-          <p className="fine">
-            Signing in also sets up this computer to approve steps for you. The approval key stays on this
-            computer.
-          </p>
         </div>
-      </main>
-    );
-  }
-
+        <div className="voice-speed">
+          <label htmlFor="voice-speed">Speaking speed · {conversationRate.toFixed(2)}×</label>
+          <input id="voice-speed" type="range" min="0.75" max="1.5" step="0.05" value={conversationRate}
+            aria-valuetext={conversationRate.toFixed(2) + " times normal"} onChange={event => {
+              const rate = event.currentTarget.valueAsNumber;
+              localStorage.setItem("amos.desktop.speech-rate", String(rate));
+              setSpeechRate(rate);
+            }} />
+          <button className="quiet" disabled={speechRate === null} onClick={() => {
+            localStorage.removeItem("amos.desktop.speech-rate");
+            setSpeechRate(null);
+          }}>Use voice default</button>
+        </div>
+        <div>
+          <strong role="status">{listenState === "opening" ? "Opening microphone…" : listenState === "off" ? "Microphone off" : listenState === "hearing" ? "Hearing you…" : transcribing ? "Transcribing…" : listeningHint || (addressed ? "Listening for “Hey AMOS”" : "Listening")}</strong>
+          {activeInput && <p>Using {activeInput}</p>}
+          {micFeedback && <p role="status">{micFeedback}</p>}
+          <p>{listenState === "off" ? "Start Talk to use your microphone." : "AMOS transcribes detected speech while Talk is on. Say “AMOS, stop listening” to end."}</p>
+        </div>
+        <label><input type="checkbox" checked={addressed} onChange={e => {
+          const next = e.target.checked; micEpoch.current++; followUps.current.reset(); speechStartedAt.current = 0; setTranscribing(false);
+          setAddressed(next); localStorage.setItem("amos.desktop.addressed", String(next));
+        }} /> Start with “Hey AMOS”</label>
+      </section>;
   const live = connection === "open" || (!stream && (connection === "reconnecting" || connection === "retrying"));
-
-  return (
-    <main className="app">
-      <header>
-        <strong>{stream ? (stream === "company" ? "Company" : "Personal") + (shared ? " · " + shared.tenant_id.slice(0,8) : "") : "AMOS"}</strong>
-        <div className="controls">
-          <button onClick={() => {
-            pendingTalk.current = false; micEpoch.current++; listener.current?.stop(); player.stop();
-            setTranscribing(false); setView("launch");
-          }}>Home</button>
-          <button onClick={openCoding}>Coding</button>
-          <label className="switch">
-            <input type="checkbox" checked={speak} onChange={toggleSpeak} /> Speak replies
-          </label>
-          <select aria-label="Assistant voice" title="Voice for the next reply" value={voice} disabled={busy}
-            onChange={(e) => void chooseVoice(e.target.value as Voice)}>
-            {Object.entries(voices).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
-          </select>
-
-          <select
-            value={model}
-            disabled={busy}
-            title="Changing the model starts a new conversation"
-            onChange={(e) => void chooseModel(e.target.value as "included" | "frontier")}
-          >
-            <option value="included">Included model</option>
-            <option value="frontier">Frontier model</option>
-          </select>
-          <button onClick={() => { if (shared) clearAfter.current = sharedCursor; void startConversation(); }} disabled={busy || (!!shared && !sharedCursor)}>
-            {stream ? "Clear context" : "New conversation"}
-          </button>
-          <button className="quiet" onClick={signOut}>
-            Sign out
-          </button>
-        </div>
-      </header>
-      {connection === "reconnecting" && <div className="banner">Reconnecting…</div>}
-      {error && <div className="banner error">{error}</div>}
-
+  const conversationLog = (
       <section className="log" aria-live="polite">
         {shared && <SharedThread key={shared.session_id} session={shared} onCursor={recordCursor} onRevoked={revoke} />}
         {shared && replying && <p className="meta">AMOS is replying…</p>}
@@ -789,83 +802,138 @@ export default function App() {
         })}
         <div ref={bottom} />
       </section>
-
-      <section className="voice-bar" aria-label="Hands-free voice">
-        <div className="microphone-settings">
-          <label htmlFor="microphone-input">Microphone</label>
-          <select id="microphone-input" value={selectedInput?.id ?? microphone?.id ?? ""}
-            disabled={discovering} onChange={event => chooseInput(event.target.value)}>
-            <option value="">System default</option>
-            {microphone && !selectedInput && <option value={microphone.id}>{microphone.label || "Saved microphone"} (saved)</option>}
-            {inputs.map((device, index) => <option key={device.id} value={device.id}>{device.label || `Microphone ${index + 1}`}</option>)}
-          </select>
-          <button className="quiet" disabled={discovering || listenState === "opening"} onClick={discoverInputs}>
-            {discovering ? "Finding microphones…" : "Refresh microphones"}
-          </button>
-        </div>
-        <div className="voice-speed">
-          <label htmlFor="voice-speed">Speaking speed · {conversationRate.toFixed(2)}×</label>
-          <input id="voice-speed" type="range" min="0.75" max="1.5" step="0.05" value={conversationRate}
-            aria-valuetext={conversationRate.toFixed(2) + " times normal"} onChange={event => {
-              const rate = event.currentTarget.valueAsNumber;
-              localStorage.setItem("amos.desktop.speech-rate", String(rate));
-              setSpeechRate(rate);
-            }} />
-          <button className="quiet" disabled={speechRate === null} onClick={() => {
-            localStorage.removeItem("amos.desktop.speech-rate");
-            setSpeechRate(null);
-          }}>Use voice default</button>
-        </div>
-        <div>
-          <strong role="status">{listenState === "opening" ? "Opening microphone…" : listenState === "off" ? "Microphone off" : listenState === "hearing" ? "Hearing you…" : transcribing ? "Transcribing…" : listeningHint || (addressed ? "Listening for “Hey AMOS”" : "Listening")}</strong>
-          {activeInput && <p>Using {activeInput}</p>}
-          {micFeedback && <p role="status">{micFeedback}</p>}
-          <p>{listenState === "off" ? "Start Talk to use your microphone." : "AMOS transcribes detected speech while Talk is on. Say “AMOS, stop listening” to end."}</p>
-        </div>
-        <label><input type="checkbox" checked={addressed} onChange={e => {
-          const next = e.target.checked; micEpoch.current++; followUps.current.reset(); speechStartedAt.current = 0; setTranscribing(false);
-          setAddressed(next); localStorage.setItem("amos.desktop.addressed", String(next));
-        }} /> Start with “Hey AMOS”</label>
-      </section>
-      <footer>
-        <button
-          className={`mic ${listenState}`}
-          onClick={toggleMic}
-          disabled={discovering || (!live && listenState === "off")}
-          title={listenState === "off" ? "Talk to AMOS hands-free" : "Stop listening"}
-          aria-pressed={listenState !== "off"}
-        >
-          {listenState === "off" ? "Talk" : "Stop listening"}
-          {listenState !== "off" && (
-            <span className="level" aria-hidden="true">
-              <span style={{ width: `${Math.min(100, Math.round(level * 1200))}%` }} />
-            </span>
-          )}
-        </button>
-        <button className="quiet" onClick={attach} disabled={!live} title="Attach a file">
-          Attach
-        </button>
-        <textarea
-          value={draft}
-          placeholder={live ? "Ask or tell AMOS something" : "Connecting…"}
-          disabled={!live}
-          rows={2}
-          onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey) {
-              e.preventDefault();
-              void submit();
-            }
-          }}
-        />
-        {replying || audioPlaying ? (
-          <button onClick={stopReply}>Stop</button>
-        ) : (
-          <button className="primary" onClick={submit} disabled={!live || !draft.trim()}>
-            Send
-          </button>
-        )}
-      </footer>
-    </main>
   );
+  const codingPage = codingOpened && <main className="app" hidden={view !== "coding"}>
+    {view === "coding" && <header>{nav}{micButton}</header>}
+    {view === "coding" && hostedRequest > 0 && signedIn === false && <button onClick={signIn} disabled={busy}>Sign in to use voice</button>}
+    {error && <p className="error" role="alert">{error}</p>}
+    <Coding task={codingDraft} setTask={setCodingDraft} />
+    {view === "coding" && <details className="coding-conversation" open><summary>Coding conversation</summary>
+      {shared && stream === "coding" ? <>
+        {conversationLog}
+        <form onSubmit={event => {event.preventDefault(); void submit();}}>
+          <input aria-label="Message AMOS in Coding" value={draft} onChange={e => setDraft(e.target.value)} />
+          <button disabled={!draft.trim() || connection !== "open"}>Send</button>
+        </form>
+      </> : <button disabled={busy} onClick={() => void openConversation("coding", "coding")}>Open coding conversation</button>}
+    </details>}
+    {view === "coding" && <details className="coding-voice"><summary>Voice · {listenState === "off" ? "microphone off" : listeningHint || listenState}</summary>
+      {voiceSettings}
+      <label><input type="checkbox" checked={speak} onChange={toggleSpeak} /> Speak replies</label>
+      <select aria-label="Assistant voice" value={voice} onChange={e => void chooseVoice(e.target.value as Voice)}>
+        {Object.entries(voices).map(([id,label]) => <option key={id} value={id}>{label}</option>)}
+      </select>
+    </details>}
+  </main>;
+
+  function conversationPage() {
+    if (view === "coding") return null;
+    if (view === "launch") return <main className="center">
+      <div className="welcome home-panel"><h1>AMOS</h1>{nav}
+        <div className="launch-actions">
+          <button className="primary" onClick={talkFromHome}>Talk to AMOS</button>
+          <button onClick={() => void openConversation("personal")}>Text conversation</button>
+        </div>
+        <p className="fine">AMOS can recall your Home, Work, and Coding conversations in this account. Talk transcribes speech while the microphone is on. Local coding also works offline.</p>
+      </div>
+    </main>;
+
+    if (signedIn === null) return <main className="center"><div className="welcome">
+      <p>{busy ? "Opening hosted conversation…" : "Hosted conversation could not be opened."}</p>
+      {error && <p className="error">{error}</p>}
+      {!busy && <button onClick={() => void openConversation(stream)}>Try again</button>}
+      <button onClick={() => { pendingTalk.current = false; setView("launch"); }}>Home</button>
+      <button onClick={openCoding}>Coding</button>
+    </div></main>;
+
+    if (!signedIn) {
+      return (
+        <main className="center">
+          <div className="welcome">
+            <h1>AMOS</h1>
+            <p>Your right hand for running the company. Sign in to talk, or start a local coding job.</p>
+            <button className="primary" disabled={busy} onClick={signIn}>
+              {busy ? "Finish signing in in your browser…" : "Sign in"}
+            </button>
+            <button onClick={openCoding}>Coding · no cloud sign-in needed</button>
+            <button onClick={() => { pendingTalk.current = false; setView("launch"); }}>Home</button>
+            {error && <p className="error">{error}</p>}
+            <p className="fine">
+              Signing in also sets up this computer to approve steps for you. The approval key stays on this
+              computer.
+            </p>
+          </div>
+        </main>
+      );
+    }
+
+
+
+    return (
+      <main className="app">
+        <header>
+          <strong>{stream ? (stream === "company" ? "Work" : "Home") + (shared ? " · " + shared.tenant_id.slice(0,8) : "") : "AMOS"}</strong>
+          <div className="controls">
+            {nav}
+            <label className="switch">
+              <input type="checkbox" checked={speak} onChange={toggleSpeak} /> Speak replies
+            </label>
+            <select aria-label="Assistant voice" title="Voice for the next reply" value={voice} disabled={busy}
+              onChange={(e) => void chooseVoice(e.target.value as Voice)}>
+              {Object.entries(voices).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+            </select>
+
+            <select
+              value={model}
+              disabled={busy}
+              title="Changing the model starts a new conversation"
+              onChange={(e) => void chooseModel(e.target.value as "included" | "frontier")}
+            >
+              <option value="included">Included model</option>
+              <option value="frontier">Frontier model</option>
+            </select>
+            <button onClick={() => { if (shared) clearAfter.current = sharedCursor; void startConversation(); }} disabled={busy || (!!shared && !sharedCursor)}>
+              {stream ? "Clear context" : "New conversation"}
+            </button>
+            <button className="quiet" onClick={signOut}>
+              Sign out
+            </button>
+          </div>
+        </header>
+        {connection === "reconnecting" && <div className="banner">Reconnecting…</div>}
+        {error && <div className="banner error">{error}</div>}
+
+        {conversationLog}
+
+        {voiceSettings}
+        <footer>
+          {micButton}
+          <button className="quiet" onClick={attach} disabled={!live} title="Attach a file">
+            Attach
+          </button>
+          <textarea
+            value={draft}
+            placeholder={live ? "Ask or tell AMOS something" : "Connecting…"}
+            disabled={!live}
+            rows={2}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                void submit();
+              }
+            }}
+          />
+          {replying || audioPlaying ? (
+            <button onClick={stopReply}>Stop</button>
+          ) : (
+            <button className="primary" onClick={submit} disabled={!live || !draft.trim()}>
+              Send
+            </button>
+          )}
+        </footer>
+      </main>
+    );
+  }
+  return <>{codingPage}{conversationPage()}</>;
 }

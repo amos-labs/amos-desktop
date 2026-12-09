@@ -151,3 +151,13 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, input:focus-
 .markdown { overflow-wrap: anywhere; }
 .markdown pre { max-width: 100%; overflow-x: auto; }
 .markdown > :last-child { margin-bottom: 0; }
+
+.mode-tabs { display: flex; gap: 4px; justify-content: center; flex-wrap: wrap; }
+.mode-tabs [aria-pressed="true"] { color: var(--accent); border-color: var(--accent); }
+.coding-voice { padding: 8px 16px; border-top: 1px solid var(--line); }
+
+main.app[hidden] { display: none; }
+
+.coding-conversation { max-height: 40vh; overflow: auto; padding: 8px 16px; border-top: 1px solid var(--line); }
+.coding-conversation form { display: flex; gap: 8px; }
+.coding-conversation form input { flex: 1; }

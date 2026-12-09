@@ -32,8 +32,12 @@ impl Scope {
         let field = match kind {
             "company" => "company_conversation_id",
             "personal" => "personal_conversation_id",
-            _ => return Err("Choose a company or personal stream".into()),
+            "coding" => "coding_conversation_id",
+            _ => return Err("Choose a Work, Home or Coding stream".into()),
         };
+        if kind == "coding" && identity[field].is_null() {
+            return Err("This AMOS server hasn't enabled the Coding conversation yet. Local coding is available.".into());
+        }
         let id = |name: &str| {
             identity[name]
                 .as_str()
@@ -56,7 +60,7 @@ impl Scope {
 
     pub fn session_body(&self, model: &str, after: i64) -> Value {
         json!({"mode":"conversation","model":model,"continuity_id":self.conversation,
-               "device_id":self.device,"clear_after":after})
+               "device_id":self.device,"clear_after":after,"shared_context":true})
     }
 
     pub fn forget(&self, target: Uuid) -> Value {
@@ -93,13 +97,19 @@ mod tests {
         let device = Uuid::new_v4();
         let company = Uuid::new_v4();
         let personal = Uuid::new_v4();
-        let identity = json!({"tenant_id":tenant,"user_id":user,"company_conversation_id":company,"personal_conversation_id":personal});
-        for (kind, id) in [("company", company), ("personal", personal)] {
+        let coding = Uuid::new_v4();
+        let identity = json!({"tenant_id":tenant,"user_id":user,"company_conversation_id":company,"personal_conversation_id":personal,"coding_conversation_id":coding});
+        for (kind, id) in [
+            ("company", company),
+            ("personal", personal),
+            ("coding", coding),
+        ] {
             let scope = Scope::from_identity(&identity, kind, device).unwrap();
             let body = scope.session_body("included", 12);
             assert_eq!(body["continuity_id"], json!(id));
             assert_eq!(body["device_id"], json!(device));
             assert_eq!(body["clear_after"], 12);
+            assert_eq!(body["shared_context"], true);
             let http = scope
                 .pin(Client::new().get("http://localhost"))
                 .build()
