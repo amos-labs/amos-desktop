@@ -80,10 +80,10 @@ try {
       const context = new AudioContext();
       await context.resume();
       const input = context.createMediaStreamDestination();
-      window.say = words => {
+      window.say = (words, seconds = .55) => {
         window.words = words;
         const tone = context.createOscillator();
-        tone.connect(input); tone.start(); tone.stop(context.currentTime + .55);
+        tone.connect(input); tone.start(); tone.stop(context.currentTime + seconds);
       };
       window.micStream = input.stream;
       return input.stream;
@@ -110,7 +110,8 @@ try {
         if (sessionStorage.getItem("revoked")) throw Error("Membership unavailable (HTTP 403)");
         const messages = [{seq:1,event:{event_id:"a",kind:"user",text:"Friday",conversation_id:"shared"}},
           {seq:2,event:{event_id:"b",kind:"user",supersedes:"a",text:"Change the deadline to Tuesday",conversation_id:"shared"}}];
-        if (sessionStorage.getItem("forgot")) messages.push({seq:3,event:{event_id:"f",kind:"forget",target:"a",conversation_id:"shared"}});
+        messages.push({seq:3,event:{event_id:"reply",kind:"assistant",text:"**Shared summary**",conversation_id:"shared"}});
+        if (sessionStorage.getItem("forgot")) messages.push({seq:4,event:{event_id:"f",kind:"forget",target:"a",conversation_id:"shared"}});
         return {events:messages.filter(e=>e.seq>args.after),more:false};
       }
       if (cmd === "shared_jobs") return {jobs:[{device_id:"desktop",job_id:"original-job",title:"Tuesday draft",status:"running",reported_at:"2026-12-02T12:00:00Z"}]};
@@ -160,11 +161,35 @@ try {
     slider.dispatchEvent(new Event('input', {bubbles:true}));
   }`);
   await waitFor(() => evaluate("localStorage.getItem('amos.desktop.speech-rate') === '0.9'"));
+  const markdown = "## Financial picture\n\n- **125 records** on file\n- *Coverage* is partial";
+  await evaluate(`emit("amos-event", { type:"response.begin", payload:{response_id:"example"} });
+    emit("amos-event", { type:"response.text.delta", payload:{response_id:"example",text:${JSON.stringify(markdown)}} });
+    emit("amos-event", { type:"response.done", payload:{response_id:"example",status:"completed"} });`);
+  await waitFor(() => evaluate("document.querySelector('.reply h4')?.textContent === 'Financial picture'"));
+  assert.equal(await evaluate("document.querySelector('.reply li strong').textContent"), "125 records");
+  assert.equal(await evaluate("document.querySelector('.reply li em').textContent"), "Coverage");
   await evaluate("say('this is a conversation with a colleague')");
   await waitFor(() => evaluate("window.clipCount === 1"));
   assert.equal(await evaluate("voiceEvents.some(e=>e.kind==='message.send')"),false);
   await evaluate("say('Hey AMOS, what is next?')");
   await waitFor(() => evaluate("voiceEvents.some(e=>e.kind==='message.send' && e.payload.text==='what is next?')"));
+  await evaluate(`{
+    const id = "reply-to-interrupt";
+    const replyEvent = (type, payload) => emit("amos-event", { type, payload: {response_id:id, ...payload} });
+    replyEvent("response.begin", {});
+    const pcm = new Int16Array(24000);
+    for (let i = 0; i < pcm.length; i++) pcm[i] = Math.round(1800 * Math.sin(i / 8));
+    const encoded = btoa(String.fromCharCode(...new Uint8Array(pcm.buffer)));
+    for (let index = 0; index < 6; index++) replyEvent("response.audio", {index, generation:1, pcm:encoded});
+    replyEvent("response.done", {status:"completed"});
+  }`);
+  await waitFor(() => evaluate("!!button('Stop')"));
+  await evaluate("say('Hey Amos, change the subject', 1.3)");
+  await waitFor(() => evaluate("voiceEvents.some(e => e.kind === 'message.send' && e.payload.text === 'change the subject')"));
+  const interruption = await evaluate("voiceEvents.filter(e => e.kind === 'playback.interrupted')");
+  assert.equal(interruption.length, 1);
+  assert.equal(interruption[0].payload.response_id, "reply-to-interrupt");
+  assert.equal(interruption[0].expectedSession, "office");
   await evaluate("say('Amos, switch to Bella')");
   await waitFor(() => evaluate(`document.querySelector('[aria-label="Assistant voice"]').value === 'af_bella'`));
   assert.equal(await evaluate("document.querySelector('#voice-speed').value"), "0.9");
@@ -201,6 +226,7 @@ try {
   await evaluate("button('Continue company conversation').click()");
   await waitFor(() => evaluate("document.body.innerText.includes('Change the deadline to Tuesday')"));
   assert.ok(await evaluate("document.body.textContent.includes('Amends an earlier message') && document.body.textContent.includes('Tuesday draft')"));
+  assert.equal(await evaluate("document.querySelector('.reply strong').textContent"), "Shared summary");
   await evaluate("button('Forget').click()");
   await waitFor(() => evaluate("!!button('Confirm forget')"));
   await evaluate("button('Confirm forget').click()");

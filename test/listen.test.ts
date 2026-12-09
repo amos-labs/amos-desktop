@@ -101,7 +101,7 @@ test("an unplugged saved microphone never sends audio from the default input", a
   });
   const listener = new Listener({
     requestPermission: async () => {}, onSpeechStart() {}, onClip: () => assert.fail("wrong microphone sent audio"),
-    onState: state => states.push(state), suppressInput: () => false,
+    onState: state => states.push(state), micInput: () => "pass",
   });
   await assert.rejects(listener.start({ id: "unplugged", label: "Webcam" }), /unavailable/);
   assert.equal(requests, 1);

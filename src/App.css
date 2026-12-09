@@ -147,3 +147,7 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, input:focus-
   footer { flex-wrap: wrap; }
   footer textarea { min-width: 10ch; }
 }
+
+.markdown { overflow-wrap: anywhere; }
+.markdown pre { max-width: 100%; overflow-x: auto; }
+.markdown > :last-child { margin-bottom: 0; }

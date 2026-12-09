@@ -1,5 +1,5 @@
 // Detect local speech, keeping a short lead-in, and submit each utterance
-// as 24 kHz mono PCM. Drop microphone input while speaker audio can echo.
+// as 24 kHz mono PCM. Gate possible speaker echo before it can start a turn.
 
 import { listMicrophones, matchMicrophone, type Microphone } from "./microphones.ts";
 
@@ -11,8 +11,9 @@ export type ListenerOptions = {
   onInput?: (name: string) => void;
   onClip: (pcm: Uint8Array) => void;
   onState: (state: ListenState) => void;
-  /** Discard microphone samples while local reply audio could reach the input. */
-  suppressInput: () => boolean;
+  /** Classify mic blocks against the local speaker signal and its acoustic tail. */
+  micInput: (level: number) => "pass" | "silence" | "block";
+  onDiscard?: () => void;
   /** The microphone level (0..1), a few times a second. */
   onLevel?: (level: number) => void;
   /** Something is wrong that the person should hear about. */
@@ -65,6 +66,7 @@ type GateEvents = {
   start: () => void;
   end: () => void;
   clip: (samples: Float32Array) => void;
+  discard?: () => void;
 };
 
 /** The speech detector on its own, so it can be tested without a microphone. */
@@ -87,13 +89,13 @@ export class SpeechGate {
     this.events = events;
   }
 
-  feed(block: Float32Array, suppress = false): void {
+  feed(block: Float32Array, suppress = false, quiet = false): void {
     if (suppress) {
       if (this.speaking || this.lead.length) this.reset();
       return;
     }
     const ms = (block.length / this.rate) * 1000;
-    const level = rms(block);
+    const level = quiet ? 0 : rms(block);
     const threshold = Math.max(0.012, this.floor * 3);
     const loud = level > threshold;
     if (!this.speaking) {
@@ -145,6 +147,7 @@ export class SpeechGate {
     const enough = this.speechMs >= MIN_SPEECH_MS;
     this.reset();
     if (enough) this.events.clip(samples);
+    else this.events.discard?.();
   }
 
   private reset(): void {
@@ -247,6 +250,7 @@ export class Listener {
         this.options.onSpeechStart();
       },
       end: () => this.options.onState("listening"),
+      discard: this.options.onDiscard,
       clip: (samples) => this.options.onClip(toPcm24k(samples, context.sampleRate)),
     });
     let blocks = 0;
@@ -262,7 +266,11 @@ export class Listener {
         lastLevel = now;
         this.options.onLevel?.(level);
       }
-      gate.feed(event.data, this.options.suppressInput());
+      const mode = this.options.micInput(level);
+      // Keep the beginning of a real interruption intact while discounting
+      // possible speaker tail from the duration of confirmed speech.
+      if (mode === "silence" && !gate.speaking) event.data.fill(0);
+      gate.feed(event.data, mode === "block", mode === "silence");
     };
     // If no sound arrives, say so instead of sitting there "listening".
     setTimeout(() => {
