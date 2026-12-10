@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {catchUp, emptyJournal, visibleMessages} from "../src/shared.ts";
+import {
+  catchUp,
+  emptyJournal,
+  formatConversationHeader,
+  isCodingStreamFallbackError,
+  visibleMessages,
+} from "../src/shared.ts";
 const stream = "company";
 function row(seq: number, kind: string, text: string, more = {}) {
   return {seq, event: {event_id: String(seq), conversation_id: stream, text, kind, ...more}};
@@ -25,4 +31,39 @@ test("an invalid page leaves previously accepted history intact", async () => {
     await assert.rejects(catchUp(old,stream,async()=>page));
     assert.equal(old.messages.size,0);
   }
+});
+
+test("work header displays resolved company name instead of raw UUID prefix", () => {
+  const rawUuid = "426b4297-73f3-45df-936a-dee3c263fa1b";
+  assert.equal(
+    formatConversationHeader("company", { tenant_id: rawUuid }, []),
+    "Work",
+  );
+  assert.equal(
+    formatConversationHeader(
+      "company",
+      { tenant_id: rawUuid, tenant_name: "Amos Labs" },
+      [],
+    ),
+    "Work · Amos Labs",
+  );
+  assert.equal(
+    formatConversationHeader(
+      "company",
+      { tenant_id: rawUuid },
+      [{ tenant_id: rawUuid, tenant_name: "Northwind Studio" }],
+    ),
+    "Work · Northwind Studio",
+  );
+  assert.equal(formatConversationHeader("personal", { tenant_id: rawUuid }, []), "Home");
+  assert.equal(formatConversationHeader(null, null, []), "AMOS");
+});
+
+test("coding stream fallback classifier recognizes missing server coding_conversation_id", () => {
+  assert.equal(
+    isCodingStreamFallbackError("This AMOS server hasn't enabled the Coding conversation yet. Local coding is available."),
+    true,
+  );
+  assert.equal(isCodingStreamFallbackError("Sign-in unavailable (HTTP 401)"), false);
+  assert.equal(isCodingStreamFallbackError(null), false);
 });

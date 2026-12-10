@@ -6,12 +6,31 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub struct Scope {
     pub tenant: Uuid,
+    pub tenant_name: Option<String>,
     pub user: Uuid,
     pub conversation: Uuid,
     device: Uuid,
 }
 
+pub enum StreamResolution {
+    Scoped(Scope),
+    UnscopedCoding {
+        tenant: Option<Uuid>,
+        tenant_name: Option<String>,
+    },
+}
+
+fn identity_tenant_name(identity: &Value) -> Option<String> {
+    identity["tenant_name"]
+        .as_str()
+        .or_else(|| identity["company_name"].as_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+}
+
 impl Scope {
+    #[cfg(test)]
     pub async fn resolve(
         http: &Client,
         base: &str,
@@ -26,6 +45,43 @@ impl Scope {
             .await
             .map_err(super::unreachable_error)?;
         Self::from_identity(&super::reply(response).await?, kind, device)
+    }
+
+    pub async fn resolve_stream(
+        http: &Client,
+        base: &str,
+        token: &str,
+        kind: &str,
+        device: Uuid,
+    ) -> Result<StreamResolution, String> {
+        let response = http
+            .get(format!("{base}/api/v1/continuity/identity"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(super::unreachable_error)?;
+        Self::resolve_from_identity(&super::reply(response).await?, kind, device)
+    }
+
+    pub fn resolve_from_identity(
+        identity: &Value,
+        kind: &str,
+        device: Uuid,
+    ) -> Result<StreamResolution, String> {
+        if kind == "coding"
+            && identity["coding_conversation_id"]
+                .as_str()
+                .is_none_or(|raw| raw.trim().is_empty())
+        {
+            let tenant = identity["tenant_id"]
+                .as_str()
+                .and_then(|s| Uuid::parse_str(s).ok());
+            return Ok(StreamResolution::UnscopedCoding {
+                tenant,
+                tenant_name: identity_tenant_name(identity),
+            });
+        }
+        Self::from_identity(identity, kind, device).map(StreamResolution::Scoped)
     }
 
     pub fn from_identity(identity: &Value, kind: &str, device: Uuid) -> Result<Self, String> {
@@ -46,6 +102,7 @@ impl Scope {
         };
         Ok(Self {
             tenant: id("tenant_id")?,
+            tenant_name: identity_tenant_name(identity),
             user: id("user_id")?,
             conversation: id(field)?,
             device,
@@ -131,6 +188,25 @@ mod tests {
         }
         assert!(Scope::from_identity(&identity, "unknown", device).is_err());
         assert!(Scope::from_identity(&json!({}), "company", device).is_err());
+
+        // Absent coding_conversation_id degrades gracefully to UnscopedCoding while preserving tenant_name
+        let legacy_identity = json!({
+            "tenant_id": tenant,
+            "tenant_name": "Amos Labs",
+            "user_id": user,
+            "company_conversation_id": company,
+            "personal_conversation_id": personal
+        });
+        match Scope::resolve_from_identity(&legacy_identity, "coding", device).unwrap() {
+            StreamResolution::UnscopedCoding {
+                tenant: resolved_tenant,
+                tenant_name,
+            } => {
+                assert_eq!(resolved_tenant, Some(tenant));
+                assert_eq!(tenant_name.as_deref(), Some("Amos Labs"));
+            }
+            StreamResolution::Scoped(_) => panic!("expected unscoped coding fallback"),
+        }
     }
 
     // Invoked with an ephemeral membership by the platform workstation handoff fixture.

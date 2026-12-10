@@ -91,6 +91,21 @@ async fn sign_out(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn list_companies() -> Result<Value, String> {
+    auth::list_tenants(&base_url()).await
+}
+
+#[tauri::command]
+async fn switch_company(state: State<'_, AppState>, tenant_id: String) -> Result<Value, String> {
+    let target = uuid::Uuid::parse_str(tenant_id.trim())
+        .map_err(|_| "Invalid company ID".to_string())?;
+    if let Some(open) = state.conversation.lock().await.take() {
+        open.close();
+    }
+    auth::switch_tenant(&base_url(), target).await
+}
+
+#[tauri::command]
 async fn close_conversation(state: State<'_, AppState>, session: String) -> Result<(), String> {
     let mut current = state.conversation.lock().await;
     if current.as_ref().is_some_and(|c| c.session_id == session) {
@@ -121,15 +136,36 @@ async fn start_conversation(
     if let Some(previous) = current.take() {
         previous.close();
     }
+    let mut coding_stream_pending = false;
+    let mut fallback_tenant: Option<uuid::Uuid> = None;
+    let mut fallback_tenant_name: Option<String> = None;
     let scope = if let Some(kind) = shared.as_deref() {
-        Some(
-            continuity::Scope::resolve(&http, &base, &token, kind, auth::approval_key()?.id)
-                .await?,
+        match continuity::Scope::resolve_stream(
+            &http,
+            &base,
+            &token,
+            kind,
+            auth::approval_key()?.id,
         )
+        .await?
+        {
+            continuity::StreamResolution::Scoped(s) => Some(s),
+            continuity::StreamResolution::UnscopedCoding {
+                tenant,
+                tenant_name,
+            } => {
+                coding_stream_pending = true;
+                fallback_tenant = tenant;
+                fallback_tenant_name = tenant_name;
+                None
+            }
+        }
     } else {
         None
     };
-    if let Some(expected) = expected_conversation {
+    if let Some(expected) = expected_conversation
+        && !coding_stream_pending
+    {
         if !scope
             .as_ref()
             .is_some_and(|s| s.conversation.to_string() == expected)
@@ -137,6 +173,7 @@ async fn start_conversation(
             return Err("Membership unavailable (conversation changed)".into());
         }
     }
+    let tenants_info = auth::list_tenants(&base).await.ok();
     let create = http
         .post(format!("{base}/api/v1/companion/sessions"))
         .bearer_auth(&token);
@@ -156,9 +193,51 @@ async fn start_conversation(
         .as_str()
         .ok_or("AMOS did not start a conversation")?
         .to_string();
+    let resolved_tid = scope
+        .as_ref()
+        .map(|s| s.tenant.to_string())
+        .or_else(|| fallback_tenant.map(|t| t.to_string()))
+        .or_else(|| {
+            tenants_info
+                .as_ref()
+                .and_then(|info| info["current_tenant_id"].as_str().map(str::to_string))
+        });
     if let Some(s) = &scope {
         created["continuity_id"] = json!(s.conversation);
-        created["tenant_id"] = json!(s.tenant);
+    }
+    if let Some(tid) = &resolved_tid {
+        created["tenant_id"] = json!(tid);
+    }
+    let resolved_name = scope
+        .as_ref()
+        .and_then(|s| s.tenant_name.clone())
+        .or(fallback_tenant_name)
+        .or_else(|| {
+            let info = tenants_info.as_ref()?;
+            if let Some(tid) = resolved_tid.as_deref()
+                && let Some(found) = info["tenants"]
+                    .as_array()
+                    .and_then(|items| {
+                        items
+                            .iter()
+                            .find(|item| item["tenant_id"].as_str() == Some(tid))
+                    })
+                    .and_then(|item| item["tenant_name"].as_str())
+            {
+                return Some(found.to_string());
+            }
+            info["tenant_name"].as_str().map(str::to_string)
+        });
+    if let Some(name) = resolved_name {
+        created["tenant_name"] = json!(name);
+    }
+    if let Some(info) = tenants_info
+        && info["tenants"].is_array()
+    {
+        created["tenants"] = info["tenants"].clone();
+    }
+    if coding_stream_pending {
+        created["coding_stream_pending"] = json!(true);
     }
     *current = Some(conversation::open(
         app, base, session_id, speak, voice, scope,
@@ -425,6 +504,20 @@ async fn decide_approval(
     let message = challenge["message"]
         .as_str()
         .ok_or("AMOS sent no challenge")?;
+    let expected_scope = state
+        .conversation
+        .lock()
+        .await
+        .as_ref()
+        .and_then(|c| c.scope.as_ref().map(|s| (s.tenant, s.user)));
+    auth::validate_approval_challenge(
+        message,
+        challenge["challenge_id"].as_str(),
+        &approval_id,
+        decision,
+        expected_scope,
+        auth::current_unix_time(),
+    )?;
     let signature = auth::approval_key()?.sign(message);
     let result = reply(
         http.post(format!(
@@ -480,6 +573,8 @@ pub fn run() {
             auth_status,
             sign_in,
             sign_out,
+            list_companies,
+            switch_company,
             start_conversation,
             close_conversation,
             shared_history,

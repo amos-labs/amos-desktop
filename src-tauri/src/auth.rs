@@ -46,6 +46,97 @@ fn now() -> i64 {
         .unwrap_or(0)
 }
 
+pub fn current_unix_time() -> i64 {
+    now()
+}
+
+/// Validate a structured `AMOS-DESKTOP-APPROVAL-V1` challenge before signing with Ed25519.
+pub fn validate_approval_challenge(
+    message: &str,
+    expected_challenge_id: Option<&str>,
+    expected_approval_id: &str,
+    expected_decision: &str,
+    expected_scope: Option<(Uuid, Uuid)>,
+    now_unix: i64,
+) -> Result<(), String> {
+    if !matches!(expected_decision, "approve" | "deny") {
+        return Err("invalid approval decision".into());
+    }
+    let mut lines = message.split('\n');
+    if lines.next() != Some("AMOS-DESKTOP-APPROVAL-V1") {
+        return Err("invalid approval challenge header".into());
+    }
+    let mut fields = std::collections::HashMap::<&str, &str>::new();
+    for line in lines {
+        let Some((key, value)) = line.split_once('=') else {
+            return Err("malformed approval challenge line".into());
+        };
+        if key.is_empty() || value.is_empty() {
+            return Err("empty approval challenge field".into());
+        }
+        if fields.insert(key, value).is_some() {
+            return Err(format!("duplicate approval challenge field: {key}"));
+        }
+    }
+    let challenge_id = fields
+        .get("challenge_id")
+        .copied()
+        .ok_or("approval challenge missing challenge_id")?;
+    if let Some(expected_cid) = expected_challenge_id
+        && challenge_id != expected_cid
+    {
+        return Err("approval challenge_id mismatch".into());
+    }
+    if fields
+        .get("nonce")
+        .is_none_or(|nonce| nonce.trim().is_empty())
+    {
+        return Err("approval challenge missing nonce".into());
+    }
+    let pending_id = fields
+        .get("pending_id")
+        .copied()
+        .ok_or("approval challenge missing pending_id")?;
+    if pending_id != expected_approval_id {
+        return Err("approval challenge pending_id mismatch".into());
+    }
+    let decision = fields
+        .get("decision")
+        .copied()
+        .ok_or("approval challenge missing decision")?;
+    if !matches!(decision, "approve" | "deny") || decision != expected_decision {
+        return Err("approval challenge decision mismatch".into());
+    }
+    let tenant_raw = fields
+        .get("tenant_id")
+        .copied()
+        .ok_or("approval challenge missing tenant_id")?;
+    let tenant_id = Uuid::parse_str(tenant_raw)
+        .map_err(|_| "approval challenge has invalid tenant_id".to_string())?;
+    let user_raw = fields
+        .get("user_id")
+        .copied()
+        .ok_or("approval challenge missing user_id")?;
+    let user_id = Uuid::parse_str(user_raw)
+        .map_err(|_| "approval challenge has invalid user_id".to_string())?;
+    if let Some((expected_tenant, expected_user)) = expected_scope
+        && (tenant_id != expected_tenant || user_id != expected_user)
+    {
+        return Err("approval challenge tenant or user does not match active company".into());
+    }
+    let expires_raw = fields
+        .get("expires_at")
+        .copied()
+        .ok_or("approval challenge missing expires_at")?;
+    let expires_at: i64 = expires_raw
+        .parse()
+        .map_err(|_| "approval challenge has invalid expires_at".to_string())?;
+    if expires_at <= now_unix {
+        return Err("approval challenge has expired".into());
+    }
+    Ok(())
+}
+
 fn entry(account: &str) -> Result<keyring::Entry, String> {
     let service = SERVICE
         .get()
@@ -334,6 +425,154 @@ pub async fn access_token(base: &str) -> Result<String, String> {
     }
 }
 
+pub fn normalize_tenants_payload(payload: &Value, userinfo: Option<&Value>) -> Value {
+    let mut current_tenant_id = payload["current_tenant_id"]
+        .as_str()
+        .or_else(|| userinfo.and_then(|u| u["tenant_id"].as_str()))
+        .unwrap_or("")
+        .to_string();
+    let mut active_tenants: Vec<Value> = payload["tenants"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| item["is_active"].as_bool() != Some(false))
+                .filter_map(|item| {
+                    let tid = item["tenant_id"].as_str()?.trim();
+                    if tid.is_empty() {
+                        return None;
+                    }
+                    let name = item["tenant_name"]
+                        .as_str()
+                        .or_else(|| item["company"].as_str())
+                        .or_else(|| item["name"].as_str())
+                        .or_else(|| item["tenant_slug"].as_str())
+                        .unwrap_or(tid)
+                        .trim();
+                    Some(json!({
+                        "tenant_id": tid,
+                        "tenant_name": if name.is_empty() { tid } else { name },
+                        "tenant_slug": item["tenant_slug"].as_str().unwrap_or(""),
+                        "role": item["role"].as_str().unwrap_or(""),
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if current_tenant_id.is_empty()
+        && let Some(first) = active_tenants.first()
+        && let Some(tid) = first["tenant_id"].as_str()
+    {
+        current_tenant_id = tid.to_string();
+    }
+
+    let mut current_tenant_name = active_tenants
+        .iter()
+        .find(|item| item["tenant_id"].as_str() == Some(current_tenant_id.as_str()))
+        .and_then(|item| item["tenant_name"].as_str())
+        .map(str::to_string);
+
+    if current_tenant_name.is_none()
+        && let Some(info) = userinfo
+        && let Some(name) = info["tenant_name"]
+            .as_str()
+            .or_else(|| info["company_name"].as_str())
+            .or_else(|| info["organization_name"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        current_tenant_name = Some(name.to_string());
+        if active_tenants.is_empty() && !current_tenant_id.is_empty() {
+            active_tenants.push(json!({
+                "tenant_id": current_tenant_id,
+                "tenant_name": name,
+                "tenant_slug": info["tenant_slug"].as_str().unwrap_or(""),
+                "role": info["role"].as_str().unwrap_or(""),
+            }));
+        }
+    }
+
+    json!({
+        "current_tenant_id": if current_tenant_id.is_empty() { Value::Null } else { json!(current_tenant_id) },
+        "tenant_name": current_tenant_name,
+        "tenants": active_tenants,
+    })
+}
+
+/// Fetch active company memberships and current `tenant_name` from `/oauth/tenants`
+/// (with optional `/oauth/userinfo` enrichment when available).
+pub async fn list_tenants(base: &str) -> Result<Value, String> {
+    let token = access_token(base).await?;
+    let http = reqwest::Client::new();
+    let tenants_resp = http
+        .get(format!("{base}/oauth/tenants"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .map_err(|e| format!("could not reach AMOS: {e}"))?;
+    let tenants_json: Value = if tenants_resp.status().is_success() {
+        tenants_resp.json().await.unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+
+    let needs_userinfo = tenants_json.is_null()
+        || tenants_json["tenants"]
+            .as_array()
+            .is_none_or(std::vec::Vec::is_empty);
+    let userinfo_json = if needs_userinfo {
+        match http
+            .get(format!("{base}/oauth/userinfo"))
+            .bearer_auth(&token)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => resp.json::<Value>().await.ok(),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    Ok(normalize_tenants_payload(
+        &tenants_json,
+        userinfo_json.as_ref(),
+    ))
+}
+
+/// Switch the signed-in OAuth bearer token to another active company membership.
+pub async fn switch_tenant(base: &str, tenant_id: Uuid) -> Result<Value, String> {
+    let saved = load_tokens().ok_or("not signed in")?;
+    let token = access_token(base).await?;
+    let http = reqwest::Client::new();
+    let response = http
+        .post(format!("{base}/oauth/switch-tenant"))
+        .bearer_auth(&token)
+        .json(&json!({ "tenant_id": tenant_id }))
+        .send()
+        .await
+        .map_err(|e| format!("could not reach AMOS: {e}"))?;
+    let status = response.status();
+    let body: Value = response.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        let msg = body["error_description"]
+            .as_str()
+            .or_else(|| body["error"].as_str())
+            .unwrap_or("could not switch company");
+        return Err(msg.to_string());
+    }
+    let fresh = tokens_from(&body, &saved.client_id, saved.refresh_token)?;
+    save_tokens(&fresh)?;
+    list_tenants(base).await.or_else(|_| {
+        Ok(json!({
+            "current_tenant_id": tenant_id,
+            "tenant_name": Value::Null,
+            "tenants": [],
+        }))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,5 +632,107 @@ mod tests {
         assert!(!kept.fresh());
         let refused = tokens_from(&json!({ "error": "invalid_grant" }), "c", None).unwrap_err();
         assert_eq!(refused, "invalid_grant");
+    }
+
+    #[test]
+    fn approval_challenge_validation_enforces_header_binding_scope_and_expiry() {
+        let cid = Uuid::new_v4().to_string();
+        let pid = Uuid::new_v4().to_string();
+        let tid = Uuid::new_v4();
+        let uid = Uuid::new_v4();
+        let valid = format!(
+            "AMOS-DESKTOP-APPROVAL-V1\nchallenge_id={cid}\nnonce=abcdef012345\npending_id={pid}\ndecision=approve\ntenant_id={tid}\nuser_id={uid}\nexpires_at=2000"
+        );
+        assert!(
+            validate_approval_challenge(
+                &valid,
+                Some(&cid),
+                &pid,
+                "approve",
+                Some((tid, uid)),
+                1999,
+            )
+            .is_ok()
+        );
+
+        // Wrong header prefix
+        assert!(
+            validate_approval_challenge(
+                &valid.replace("AMOS-DESKTOP-APPROVAL-V1", "AMOS-DESKTOP-MISSION-DECISION-V1"),
+                Some(&cid),
+                &pid,
+                "approve",
+                Some((tid, uid)),
+                1999,
+            )
+            .is_err()
+        );
+        // Mismatched pending_id
+        assert!(
+            validate_approval_challenge(
+                &valid,
+                Some(&cid),
+                &Uuid::new_v4().to_string(),
+                "approve",
+                Some((tid, uid)),
+                1999,
+            )
+            .is_err()
+        );
+        // Mismatched decision
+        assert!(
+            validate_approval_challenge(
+                &valid,
+                Some(&cid),
+                &pid,
+                "deny",
+                Some((tid, uid)),
+                1999,
+            )
+            .is_err()
+        );
+        // Mismatched tenant_id against active conversation scope
+        assert!(
+            validate_approval_challenge(
+                &valid,
+                Some(&cid),
+                &pid,
+                "approve",
+                Some((Uuid::new_v4(), uid)),
+                1999,
+            )
+            .is_err()
+        );
+        // Expired challenge
+        assert!(
+            validate_approval_challenge(
+                &valid,
+                Some(&cid),
+                &pid,
+                "approve",
+                Some((tid, uid)),
+                2000,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn normalize_tenants_preserves_company_names_and_filters_inactive_memberships() {
+        let t1 = Uuid::new_v4();
+        let t2 = Uuid::new_v4();
+        let t3 = Uuid::new_v4();
+        let payload = json!({
+            "current_tenant_id": t2,
+            "tenants": [
+                { "tenant_id": t1, "tenant_name": "Amos Labs", "tenant_slug": "amos-labs", "role": "owner", "is_active": true },
+                { "tenant_id": t2, "tenant_name": "Northwind Studio", "tenant_slug": "northwind", "role": "admin", "is_active": true },
+                { "tenant_id": t3, "tenant_name": "Archived Co", "tenant_slug": "archived", "role": "member", "is_active": false }
+            ]
+        });
+        let out = normalize_tenants_payload(&payload, None);
+        assert_eq!(out["current_tenant_id"], json!(t2.to_string()));
+        assert_eq!(out["tenant_name"], json!("Northwind Studio"));
+        assert_eq!(out["tenants"].as_array().unwrap().len(), 2);
     }
 }

@@ -9,7 +9,13 @@ import { voices, VoiceFollowUp, speechAction, type Voice } from "./officeVoice";
 import { VoicePlayer, type AudioFrame } from "./voice";
 import { Listener, type ListenState } from "./listen";
 import { SharedThread } from "./SharedThread";
-import type { SharedSession } from "./shared";
+import {
+  formatConversationHeader,
+  isCodingStreamFallbackError,
+  type SharedSession,
+  type StartConversationReply,
+  type TenantOption,
+} from "./shared";
 import { listMicrophones, matchMicrophone, savedMicrophone, type Microphone } from "./microphones";
 import "./App.css";
 
@@ -100,6 +106,10 @@ export default function App() {
   const autoStarted = useRef(false);
   const [stream, setStream] = useState<"company" | "personal" | "coding" | null>(null);
   const [shared, setShared] = useState<SharedSession | null>(null);
+  const [tenants, setTenants] = useState<TenantOption[]>([]);
+  const [activeTenantId, setActiveTenantId] = useState("");
+  const [activeTenantName, setActiveTenantName] = useState("");
+  const [codingStreamPending, setCodingStreamPending] = useState(false);
   const retired = useRef(new Set<string>());
   const activeSession = useRef("");
   const [sharedCursor, recordCursor] = useState(0);
@@ -112,11 +122,12 @@ export default function App() {
     }
     activeSession.current = "";
     sessionRevision.current++;
-    setCodingDraft(""); setCodingOpened(false); setView("conversation");
+    setCodingDraft(""); setCodingOpened(false); setCodingStreamPending(false); setView("conversation");
     setReplying(false);
     micEpoch.current++; pendingTalk.current = false; setTranscribing(false);
     listener.current?.stop(); player.stop();
-    setShared(null); setDraft(""); setItems([]); setConnection("signed_out"); setSignedIn(false);
+    setShared(null); setTenants([]); setActiveTenantId(""); setActiveTenantName("");
+    setDraft(""); setItems([]); setConnection("signed_out"); setSignedIn(false);
     autoStarted.current = false;
   }, []);
 
@@ -270,10 +281,61 @@ export default function App() {
     revoke();
   }
 
-  async function startConversation(chosen: "included" | "frontier" = model) {
+  const applyTenantsPayload = useCallback((payload: unknown) => {
+    if (!payload || typeof payload !== "object") return;
+    const data = payload as {
+      current_tenant_id?: string | null;
+      tenant_id?: string;
+      tenant_name?: string | null;
+      tenants?: TenantOption[];
+    };
+    if (Array.isArray(data.tenants)) setTenants(data.tenants);
+    const tid = data.current_tenant_id || data.tenant_id;
+    if (typeof tid === "string" && tid.trim()) setActiveTenantId(tid.trim());
+    if (typeof data.tenant_name === "string" && data.tenant_name.trim()) {
+      setActiveTenantName(data.tenant_name.trim());
+    } else if (typeof tid === "string" && Array.isArray(data.tenants)) {
+      const match = data.tenants.find(item => item.tenant_id === tid);
+      if (match?.tenant_name) setActiveTenantName(match.tenant_name);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!signedIn) return;
+    let alive = true;
+    void invoke("list_companies")
+      .then(result => {
+        if (alive) applyTenantsPayload(result);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [signedIn, applyTenantsPayload]);
+
+  async function switchCompany(nextTenantId: string) {
+    if (!nextTenantId || nextTenantId === (shared?.tenant_id || activeTenantId) || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const updated = await invoke("switch_company", { tenantId: nextTenantId });
+      applyTenantsPayload(updated);
+      clearAfter.current = 0;
+      recordCursor(0);
+      setShared(null);
+      setItems([]);
+      await startConversation(model, true);
+    } catch (e) {
+      setError(String(e));
+      setBusy(false);
+    }
+  }
+
+  async function startConversation(chosen: "included" | "frontier" = model, ignoreExpectedConversation = false) {
     const revision = ++sessionRevision.current;
     setBusy(true);
     setError(null);
+    setCodingStreamPending(false);
     player.unlock();
     micEpoch.current++; setTranscribing(false);
     try {
@@ -283,19 +345,42 @@ export default function App() {
       player.resetSession();
       seen.current = new Set();
       setItems([]); setShared(null); setReplying(false); setConnection("connecting");
-      const session = await invoke<SharedSession>("start_conversation", { model: chosen, speak, voice, shared: stream, clearAfter: clearAfter.current, expectedConversation: shared?.continuity_id });
+      const session = await invoke<StartConversationReply>("start_conversation", {
+        model: chosen,
+        speak,
+        voice,
+        shared: stream,
+        clearAfter: clearAfter.current,
+        expectedConversation: ignoreExpectedConversation ? undefined : shared?.continuity_id,
+      });
       if (revision !== sessionRevision.current) {
         retired.current.add(session.session_id);
         void invoke("close_conversation", {session: session.session_id}).catch(() => undefined);
         return;
       }
       activeSession.current = session.session_id;
-      if (stream) setShared(session);
+      applyTenantsPayload(session);
+      if (session.coding_stream_pending) setCodingStreamPending(true);
+      if (stream && session.continuity_id) {
+        setShared({
+          session_id: session.session_id,
+          tenant_id: session.tenant_id || activeTenantId || "",
+          continuity_id: session.continuity_id,
+          tenant_name: session.tenant_name,
+          tenants: session.tenants,
+        });
+      }
     } catch (e) {
       if (revision !== sessionRevision.current) return;
       setConnection("idle");
-      if (/Sign-in unavailable|Membership unavailable/.test(String(e))) revoke();
-      setError(String(e));
+      const message = String(e);
+      if (/Sign-in unavailable|Membership unavailable/.test(message)) revoke();
+      if (stream === "coding" && isCodingStreamFallbackError(message)) {
+        setCodingStreamPending(true);
+        setError(null);
+      } else {
+        setError(message);
+      }
     } finally {
       setBusy(false);
     }
@@ -785,12 +870,34 @@ export default function App() {
         <div ref={bottom} />
       </section>
   );
+  const companySwitcher = signedIn && tenants.length > 1 ? (
+    <select
+      aria-label="Switch company"
+      title="Switch active company"
+      value={shared?.tenant_id || activeTenantId || tenants[0]?.tenant_id || ""}
+      disabled={busy}
+      onChange={(e) => void switchCompany(e.target.value)}
+    >
+      {tenants.map((t) => (
+        <option key={t.tenant_id} value={t.tenant_id}>
+          {t.tenant_name}
+        </option>
+      ))}
+    </select>
+  ) : null;
+
+  const codingError = error && !isCodingStreamFallbackError(error) ? error : null;
   const codingPage = codingOpened && <main className="app" hidden={view !== "coding"}>
-    {view === "coding" && <header>{nav}{micButton}</header>}
-    {error && <p className="error" role="alert">{error}</p>}
+    {view === "coding" && <header>{nav}{companySwitcher}{micButton}</header>}
+    {codingError && <p className="error" role="alert">{codingError}</p>}
     <Coding task={codingDraft} setTask={setCodingDraft} />
     {view === "coding" && <details className="coding-conversation" open><summary>Coding conversation</summary>
       {signedIn ? <>
+        {codingStreamPending && (
+          <p className="meta" role="status">
+            Shared cross-device Coding sync is initializing; your session and local coding workspace are ready.
+          </p>
+        )}
         {conversationLog}
         <form onSubmit={event => {event.preventDefault(); void submit();}}>
           <input aria-label="Message AMOS in Coding" disabled={!live} value={draft} onChange={e => setDraft(e.target.value)} />
@@ -850,9 +957,10 @@ export default function App() {
     return (
       <main className="app">
         <header>
-          <strong>{stream ? (stream === "company" ? "Work" : "Home") + (shared ? " · " + shared.tenant_id.slice(0,8) : "") : "AMOS"}</strong>
+          <strong>{formatConversationHeader(stream, shared, tenants, activeTenantId, activeTenantName)}</strong>
           <div className="controls">
             {nav}
+            {stream === "company" && companySwitcher}
             <label className="switch">
               <input type="checkbox" checked={speak} onChange={toggleSpeak} /> Speak replies
             </label>
