@@ -1,9 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { PhoneReview } from "./PhoneReview";
-
 import { WorkerInbox } from "./WorkerInbox";
+import { parseUnifiedDiff } from "./diff";
 
 type Review = {
   id: string; title: string; provider: string; status: string; summary: string;
@@ -76,50 +76,192 @@ export function Coding({ task, setTask }: { task: string; setTask: (text: string
     finally { setBusy(false); }
   }
 
+  const diffFiles = useMemo(() => (review?.patch ? parseUnifiedDiff(review.patch) : []), [review?.patch]);
+
   return <section className="coding-page">
       <WorkerInbox />
-      <div className="card coding-form">
+
+      <div className="card coding-form dispatch-card">
+        <div className="card-eyebrow-row">
+          <span className="eyebrow">ISOLATED WORKTREE HARNESS</span>
+          <span className="fine">Runs locally · Zero cloud sign-in required for Home Qwen</span>
+        </div>
         <h1>Work on a repository</h1>
-        <p>Start a job on this computer. Home Qwen does not require an AMOS cloud sign-in.</p>
-        <label>Repository</label>
-        <div className="row"><button onClick={chooseRepo} disabled={busy}>Choose folder…</button><span className="repo-path">{repo || "No repository selected"}</span></div>
-        <label htmlFor="coding-provider">Model provider</label>
-        <select id="coding-provider" value={provider} disabled={busy} onChange={(event) => setProvider(event.target.value)}>
-          <option value="amos-local">Home Qwen</option><option value="amos-qwen">AMOS Intelligence</option>
-        </select>
-        <p className="fine">{provider === "amos-local"
-          ? "Your home computer runs the model. Keep it reachable while the job runs."
-          : "AMOS Intelligence processes the task and repository context in the cloud."}</p>
-        <label htmlFor="coding-task">Task</label>
-        <textarea id="coding-task" rows={5} value={task} maxLength={4000} disabled={busy} onChange={(event) => { setTask(event.target.value); setApproveCheck(false); }} placeholder="Describe the change you want…" />
-        <p className="fine">The harness prepares changes in an isolated worktree. Jobs without approved checks are reported as partially verified.</p>
-        <label htmlFor="coding-check">Check command (optional)</label>
-        <input id="coding-check" value={check} maxLength={1024} disabled={busy} onChange={(event) => { setCheck(event.target.value); setApproveCheck(false); }} placeholder="For example: python -m unittest" />
-        {check.trim() && <label className="switch"><input type="checkbox" checked={approveCheck} disabled={busy} onChange={(event) => setApproveCheck(event.target.checked)} /> I approve running this exact command against this job’s worktree</label>}
-        <label className="switch"><input type="checkbox" checked={sharePatch} disabled={busy} onChange={(event) => setSharePatch(event.target.checked)} /> Include the code changes and reviewer’s notes in my phone review</label>
-        <p className="fine">Once connected, new reviews share the job title, status, summary and check commands and results with your AMOS account.</p>
-        <button className="primary" disabled={busy || !repo || !task.trim() || (!!check.trim() && !approveCheck)} onClick={start}>{busy ? "Working…" : "Start coding job"}</button>
+
+        <div className="field-grid">
+          <div className="field-block">
+            <label>Repository</label>
+            <div className="repo-picker-row">
+              <button type="button" onClick={chooseRepo} disabled={busy}>Choose folder…</button>
+              <code className={`repo-path ${repo ? "has-repo" : ""}`}>{repo || "No repository selected"}</code>
+            </div>
+          </div>
+
+          <div className="field-block">
+            <label htmlFor="coding-provider">Model provider</label>
+            <select id="coding-provider" value={provider} disabled={busy} onChange={(event) => setProvider(event.target.value)}>
+              <option value="amos-local">Home Qwen</option>
+              <option value="amos-qwen">AMOS Intelligence</option>
+            </select>
+            <p className="fine">{provider === "amos-local"
+              ? "Runs on your local Qwen node. Keep it reachable while the job runs."
+              : "AMOS Intelligence processes the task and repository context in the cloud."}</p>
+          </div>
+        </div>
+
+        <div className="field-block">
+          <label htmlFor="coding-task">Task</label>
+          <textarea
+            id="coding-task"
+            rows={4}
+            value={task}
+            maxLength={4000}
+            disabled={busy}
+            onChange={(event) => { setTask(event.target.value); setApproveCheck(false); }}
+            placeholder="Describe the change, bug fix, or refactor you want…"
+          />
+          <p className="fine">Changes execute in an isolated Git worktree. Jobs without an approved check command are marked partially verified.</p>
+        </div>
+
+        <div className="verification-box">
+          <div className="field-block">
+            <label htmlFor="coding-check">Verification command <span className="fine">(optional)</span></label>
+            <input
+              id="coding-check"
+              value={check}
+              maxLength={1024}
+              disabled={busy}
+              onChange={(event) => { setCheck(event.target.value); setApproveCheck(false); }}
+              placeholder="e.g. npm test, cargo test --locked, python -m unittest"
+            />
+          </div>
+          {check.trim() && (
+            <label className="switch approve-check-row">
+              <input type="checkbox" checked={approveCheck} disabled={busy} onChange={(event) => setApproveCheck(event.target.checked)} />
+              <span>I approve running this exact command against this job’s isolated worktree</span>
+            </label>
+          )}
+          <label className="switch">
+            <input type="checkbox" checked={sharePatch} disabled={busy} onChange={(event) => setSharePatch(event.target.checked)} />
+            <span>Include the code diff and reviewer notes in iPhone Companion review</span>
+          </label>
+        </div>
+
+        <div className="dispatch-actions">
+          <button
+            className="primary"
+            disabled={busy || !repo || !task.trim() || (!!check.trim() && !approveCheck)}
+            onClick={start}
+          >
+            {busy ? "Working…" : "Start coding job"}
+          </button>
+          <span className="fine">Connected accounts sync job title, status, summary, and check outcomes automatically.</span>
+        </div>
       </div>
+
       {error && <p className="error" role="alert">{error}</p>}
-      <div className="card coding-form">
-        <h2>Local job review</h2>
-        <details><summary>Find another job by ID</summary>
-          <div className="row"><input aria-label="Job identifier" disabled={busy} value={jobId} onChange={(event) => { setJobId(event.target.value); setReview(null); }} placeholder="12-character job ID" /><button disabled={busy || !/^[0-9a-f]{12}$/.test(jobId.trim())} onClick={() => refresh()}>Open review</button></div>
-        </details>
-        {!review && <p className="fine">Your latest job will appear here.</p>}
-        {review && <>
-          <h3>{review.title}</h3><p>{review.status} · {review.provider === "amos-local" ? "Home Qwen" : review.provider === "amos-qwen" ? "AMOS Intelligence" : review.provider}</p>
-          <button type="button" disabled={busy} onClick={() => refresh(review.id)}>Refresh review</button>
-        </>}
+
+      <div className="card coding-form review-card">
+        <div className="review-card-header">
+          <div>
+            <span className="eyebrow">INSPECTION & DIFF</span>
+            <h2>Local job review</h2>
+          </div>
+          <details className="job-lookup">
+            <summary>Find another job by ID</summary>
+            <div className="row job-lookup-row">
+              <input
+                aria-label="Job identifier"
+                disabled={busy}
+                value={jobId}
+                onChange={(event) => { setJobId(event.target.value); setReview(null); }}
+                placeholder="12-character job ID"
+              />
+              <button disabled={busy || !/^[0-9a-f]{12}$/.test(jobId.trim())} onClick={() => refresh()}>Open review</button>
+            </div>
+          </details>
+        </div>
+
+        {!review && <p className="fine empty-review-hint">Your latest coding job, verification checks, and unified Git diff will appear here.</p>}
+
+        {review && (
+          <div className="review-active-header">
+            <div className="review-title-block">
+              <h3>{review.title}</h3>
+              <div className="review-badges">
+                <span className={`status-pill status-${review.status}`}>{review.status}</span>
+                <span className="meta-chip">{review.provider === "amos-local" ? "Home Qwen" : review.provider === "amos-qwen" ? "AMOS Intelligence" : review.provider}</span>
+                <code className="meta-chip">{review.id}</code>
+              </div>
+            </div>
+            <button type="button" className="quiet" disabled={busy} onClick={() => refresh(review.id)}>Refresh review</button>
+          </div>
+        )}
+
         <PhoneReview job={review} onShare={(id, state) => {
           setReview((current) => current?.id === id ? { ...current, review_state: state } : current);
         }} />
+
         {review && <>
-          <p className="coding-summary">{review.summary || "No summary yet."}</p>
-          <h3>Checks</h3>
-          {review.checks.length ? <ul>{review.checks.map((check, index) => <li key={index}><code>{check.command}</code> — {check.status}</li>)}</ul> : <p className="fine">No check results recorded.</p>}
-          <h3>Patch</h3>
-          {review.patch ? <pre className="coding-patch">{review.patch}</pre> : <p className="fine">No patch available yet.</p>}
+          <div className="review-section">
+            <h3>Summary</h3>
+            <p className="coding-summary">{review.summary || "No summary yet."}</p>
+          </div>
+
+          <div className="review-section">
+            <h3>Checks</h3>
+            {review.checks.length ? (
+              <ul className="check-list">
+                {review.checks.map((item, index) => (
+                  <li key={index} className="check-row">
+                    <code>{item.command}</code>
+                    <span className={`status-pill status-${item.status}`}>{item.status}</span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="fine">No check results recorded.</p>
+            )}
+          </div>
+
+          <div className="review-section">
+            <div className="diff-section-header">
+              <h3>Patch</h3>
+              {diffFiles.length > 0 && (
+                <span className="fine">
+                  {diffFiles.length} {diffFiles.length === 1 ? "file" : "files"} changed
+                </span>
+              )}
+            </div>
+            {review.patch ? (
+              diffFiles.length > 0 ? (
+                <div className="diff-viewer">
+                  {diffFiles.map((file, fileIdx) => (
+                    <div className="diff-file" key={`${file.path}-${fileIdx}`}>
+                      <div className="diff-file-header">
+                        <code className="diff-file-path">{file.path}</code>
+                        <span className="diff-stats">
+                          <span className="diff-stat-add">+{file.added}</span>
+                          <span className="diff-stat-del">−{file.removed}</span>
+                        </span>
+                      </div>
+                      <pre className="coding-patch">
+                        {file.lines.map((line, lineIdx) => (
+                          <div key={lineIdx} className={`diff-line diff-${line.kind}`}>
+                            {line.text || " "}
+                          </div>
+                        ))}
+                      </pre>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <pre className="coding-patch">{review.patch}</pre>
+              )
+            ) : (
+              <p className="fine">No patch available yet.</p>
+            )}
+          </div>
         </>}
       </div>
   </section>;

@@ -14,10 +14,10 @@
       {
         "title": "AMOS",
         "backgroundThrottling": "disabled",
-        "width": 980,
-        "height": 760,
-        "minWidth": 560,
-        "minHeight": 480
+        "width": 1240,
+        "height": 820,
+        "minWidth": 760,
+        "minHeight": 560
       }
     ],
     "security": {

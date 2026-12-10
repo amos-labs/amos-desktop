@@ -162,7 +162,7 @@ try {
     assert.deepEqual(await evaluate("[...document.querySelectorAll('button')].map(b => b.textContent)"), ["Home", "Work", "Coding"]);
     assert.equal(await evaluate("!!window.authChecked || !!window.micStream"), false);
     await evaluate(`button(${JSON.stringify(mode)}).click()`);
-    const selector = mode === "Coding" ? ".coding-conversation input" : "footer textarea";
+    const selector = mode === "Coding" ? ".coding-conversation textarea" : "footer textarea";
     await waitFor(() => evaluate(`document.querySelector('${selector}')?.disabled === false && button('Talk')?.disabled === false`));
     assert.equal(await evaluate("lastShared"), stream);
     assert.equal(await evaluate("!!window.micStream"), false);
