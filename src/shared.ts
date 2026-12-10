@@ -2,8 +2,67 @@ export type SharedEvent = {
   event_id: string; conversation_id: string; kind: string; text?: string; supersedes?: string; target?: string;
 };
 export type EventPage = { more: boolean; events: { seq: number; event: SharedEvent }[] };
-export type SharedSession = { session_id: string; tenant_id: string; continuity_id: string };
+export type TenantOption = {
+  tenant_id: string;
+  tenant_name: string;
+  tenant_slug?: string;
+  role?: string;
+};
+export type SharedSession = {
+  session_id: string;
+  tenant_id: string;
+  continuity_id: string;
+  tenant_name?: string;
+  tenants?: TenantOption[];
+};
+export type StartConversationReply = {
+  session_id: string;
+  tenant_id?: string;
+  tenant_name?: string;
+  continuity_id?: string;
+  tenants?: TenantOption[];
+  coding_stream_pending?: boolean;
+};
 export type SharedJob = { device_id: string; job_id: string; title?: string; status: string; reported_at: string };
+
+const UUID_LIKE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$|^[0-9a-f]{12,}$/i;
+
+export function resolveCompanyDisplayName(
+  shared: { tenant_id?: string; tenant_name?: string } | null,
+  tenants: TenantOption[],
+  activeTenantId?: string,
+  activeTenantName?: string,
+): string {
+  const targetId = shared?.tenant_id || activeTenantId || "";
+  const matched = targetId ? tenants.find(t => t.tenant_id === targetId) : undefined;
+  const candidate = (
+    shared?.tenant_name?.trim() ||
+    matched?.tenant_name?.trim() ||
+    activeTenantName?.trim() ||
+    ""
+  );
+  if (candidate && !UUID_LIKE.test(candidate)) return candidate;
+  if (targetId && !UUID_LIKE.test(targetId)) return targetId;
+  return "";
+}
+
+export function formatConversationHeader(
+  stream: "company" | "personal" | "coding" | null,
+  shared: { tenant_id?: string; tenant_name?: string } | null,
+  tenants: TenantOption[],
+  activeTenantId?: string,
+  activeTenantName?: string,
+): string {
+  if (!stream) return "AMOS";
+  if (stream !== "company") return "Home";
+  const company = resolveCompanyDisplayName(shared, tenants, activeTenantId, activeTenantName);
+  return company ? `Work · ${company}` : "Work";
+}
+
+export function isCodingStreamFallbackError(error: string | null): boolean {
+  if (!error) return false;
+  return /hasn't enabled the Coding conversation yet|coding_conversation_id/i.test(error);
+}
 
 export function emptyJournal() {
   return { after: 0, messages: new Map<string, SharedEvent>(), forgotten: new Set<string>() };

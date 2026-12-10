@@ -1,7 +1,8 @@
 name: Mac desktop handoff
 on:
   push:
-    branches: [feat/desktop-conversation-handoff]
+    branches: [main]
+  pull_request:
   workflow_dispatch:
 permissions:
   contents: read
