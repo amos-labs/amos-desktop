@@ -12,6 +12,7 @@ import { SharedThread } from "./SharedThread";
 import {
   formatConversationHeader,
   isCodingStreamFallbackError,
+  resolveCompanyDisplayName,
   type SharedSession,
   type StartConversationReply,
   type TenantOption,
@@ -38,6 +39,24 @@ const OUTCOME_WORDS: Record<string, string> = {
   declined: "Declined.",
   failed: "Approved, but it did not work.",
 };
+
+const MODE_META = {
+  home: {
+    label: "Home",
+    eyebrow: "PERSONAL · ⌘1",
+    desc: "Private cross-device voice, memory & personal tasks",
+  },
+  work: {
+    label: "Work",
+    eyebrow: "COMPANY BRAIN · ⌘2",
+    desc: "Governed company operations, Strategy Genes & approvals",
+  },
+  coding: {
+    label: "Coding",
+    eyebrow: "LOCAL WORKER · ⌘3",
+    desc: "Isolated Git worktrees, unified diffs & iPhone review",
+  },
+} as const;
 
 function bytesLabel(bytes: number): string {
   return bytes > 1_000_000 ? `${(bytes / 1_000_000).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1000))} KB`;
@@ -76,6 +95,9 @@ export default function App() {
   addressedRef.current = addressed;
   const [codingOpened, setCodingOpened] = useState(false);
   const [codingDraft, setCodingDraft] = useState("");
+  const [codingChatOpen, setCodingChatOpen] = useState(true);
+  const [audioOpen, setAudioOpen] = useState(false);
+  const audioWrapRef = useRef<HTMLDivElement>(null);
   const pendingTalk = useRef(false);
   const micEpoch = useRef(0);
   const clipQueue = useRef(Promise.resolve());
@@ -114,6 +136,7 @@ export default function App() {
   const activeSession = useRef("");
   const [sharedCursor, recordCursor] = useState(0);
   const clearAfter = useRef(0);
+
   const revoke = useCallback(() => {
     const session = activeSession.current;
     if (session) {
@@ -122,14 +145,14 @@ export default function App() {
     }
     activeSession.current = "";
     sessionRevision.current++;
-    setCodingDraft(""); setCodingOpened(false); setCodingStreamPending(false); setView("conversation");
+    setCodingDraft(""); setCodingOpened(false); setCodingStreamPending(false); setAudioOpen(false); setView("conversation");
     setReplying(false);
     micEpoch.current++; pendingTalk.current = false; setTranscribing(false);
     listener.current?.stop(); player.stop();
     setShared(null); setTenants([]); setActiveTenantId(""); setActiveTenantName("");
     setDraft(""); setItems([]); setConnection("signed_out"); setSignedIn(false);
     autoStarted.current = false;
-  }, []);
+  }, [player]);
 
   const diag = useCallback((line: string) => void invoke("log_line", { line }).catch(() => undefined), []);
   const add = useCallback((item: Item) => setItems((all) => [...all, item]), []);
@@ -221,7 +244,7 @@ export default function App() {
       onEvent.then((stop) => stop());
       onConnection.then((stop) => stop());
     };
-  }, [add, update, revoke]);
+  }, [add, update, revoke, player]);
 
   const speakRef = useRef(speak);
   useEffect(() => {
@@ -243,6 +266,7 @@ export default function App() {
 
   async function openConversation(kind: "company" | "personal" | "coding" | null = null, destination: typeof view = "conversation") {
     if (busy) return;
+    setAudioOpen(false);
     setView(destination);
     if (activeSession.current && stream === kind && signedIn && connection === "open") return;
     sessionRevision.current++;
@@ -273,7 +297,7 @@ export default function App() {
   }
 
   async function signOut() {
-    micEpoch.current++; pendingTalk.current = false; setTranscribing(false); setCodingDraft("");
+    micEpoch.current++; pendingTalk.current = false; setTranscribing(false); setCodingDraft(""); setAudioOpen(false);
     listener.current?.stop();
     await invoke("sign_out");
     setItems([]);
@@ -431,7 +455,7 @@ export default function App() {
       kind: "playback.interrupted", expectedSession: activeSession.current,
       payload: { response_id: player.responseId, through_index: heard },
     }).catch(() => undefined);
-  }, []);
+  }, [player]);
 
   const sendSpoken = useCallback((pcm: Uint8Array) => {
     const hold = speechHold.current;
@@ -452,8 +476,6 @@ export default function App() {
     clipQueue.current = clipQueue.current.then(async () => {
       try {
         if (!current()) return;
-        // The wake clip ahead of this one may still have been transcribing
-        // when this utterance started. Consume its window in capture order.
         const followUp = followUps.current.allows(startedAt);
         if (followUp) followUps.current.reset();
         setMicFeedback("");
@@ -514,7 +536,7 @@ export default function App() {
         if (current()) setTranscribing(false);
       }
     });
-  }, [add, chooseVoice, interruptPlayback, diag]);
+  }, [add, chooseVoice, interruptPlayback, diag, player]);
 
   useEffect(() => {
     listener.current = new Listener({
@@ -542,7 +564,7 @@ export default function App() {
       log: diag,
     });
     return () => listener.current?.stop();
-  }, [sendSpoken, add, diag]);
+  }, [sendSpoken, add, diag, player]);
 
   useEffect(() => {
     if (!signedIn || !navigator.mediaDevices?.enumerateDevices) return;
@@ -567,8 +589,6 @@ export default function App() {
     setMicFeedback("");
     let probe: MediaStream | undefined;
     try {
-      // Device names may be hidden until the user grants microphone access.
-      // Use this short-lived stream only to enumerate inputs.
       if (!listener.current?.on) {
         await invoke("request_microphone");
         if (discovery.current !== attempt) return;
@@ -630,6 +650,7 @@ export default function App() {
       pendingTalk.current = false;
       if (!listener.current?.on) void toggleMic();
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connection, busy, view]);
 
   async function sendText(text: string) {
@@ -653,12 +674,12 @@ export default function App() {
     }
   }
 
-  async function stopReply() {
+  const stopReply = useCallback(async () => {
     followUps.current.reset();
     const session = activeSession.current;
     await interruptPlayback();
     if (replying) await invoke("send_event", { kind: "response.cancel", payload: {}, expectedSession: session });
-  }
+  }, [interruptPlayback, replying]);
 
   async function attach() {
     const path = await open({ multiple: false, directory: false });
@@ -710,70 +731,250 @@ export default function App() {
   }
   navigateByVoice.current = selectMode;
 
-  const nav = <nav aria-label="Desktop mode" className="mode-tabs">
-    {(["home", "work", "coding"] as const).map(mode =>
-      <button key={mode} disabled={busy} aria-pressed={view !== "launch" && mode === (view === "coding" ? "coding" : stream === "company" ? "work" : "home")}
-        onClick={() => selectMode(mode)}>{mode[0].toUpperCase() + mode.slice(1)}</button>)}
-  </nav>;
-  const micButton = <button
-          className={`mic ${listenState}`}
-          onClick={() => void toggleMic()}
-          disabled={discovering || busy || (!listener.current?.on && connection !== "open")}
-          title={listenState === "off" ? "Talk to AMOS hands-free" : "Stop listening"}
-          aria-pressed={listenState !== "off"}
+  // Global operator shortcuts (Cmd/Ctrl+1/2/3 mode switch, Escape closes popover or interrupts playback)
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
+        if (e.key === "1") { e.preventDefault(); navigateByVoice.current("home"); }
+        else if (e.key === "2") { e.preventDefault(); navigateByVoice.current("work"); }
+        else if (e.key === "3") { e.preventDefault(); navigateByVoice.current("coding"); }
+      } else if (e.key === "Escape") {
+        if (audioOpen) {
+          e.preventDefault();
+          setAudioOpen(false);
+        } else if (replying || audioPlaying) {
+          e.preventDefault();
+          void stopReply();
+        }
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [audioOpen, replying, audioPlaying, stopReply]);
+
+  // Outside-click dismiss for Audio settings popover
+  useEffect(() => {
+    if (!audioOpen) return;
+    function onPointerDown(e: MouseEvent) {
+      if (audioWrapRef.current && !audioWrapRef.current.contains(e.target as Node)) {
+        setAudioOpen(false);
+      }
+    }
+    document.addEventListener("mousedown", onPointerDown);
+    return () => document.removeEventListener("mousedown", onPointerDown);
+  }, [audioOpen]);
+
+  const activeModeKey = view === "coding" ? "coding" : stream === "company" ? "work" : "home";
+  const nav = (isLauncher = false) => (
+    <nav aria-label="Desktop mode" className={`mode-tabs ${isLauncher ? "launch-tabs" : "shell-tabs"}`}>
+      {(["home", "work", "coding"] as const).map(mode => (
+        <button
+          key={mode}
+          disabled={busy}
+          data-eyebrow={MODE_META[mode].eyebrow}
+          data-desc={MODE_META[mode].desc}
+          aria-pressed={view !== "launch" && mode === activeModeKey}
+          onClick={() => selectMode(mode)}
         >
-          {listenState === "off" ? "Talk" : "Stop listening"}
-          {listenState !== "off" && (
-            <span className="level" aria-hidden="true">
-              <span style={{ width: `${Math.min(100, Math.round(level * 1200))}%` }} />
-            </span>
-          )}
-        </button>;
-  const voiceSettings = <section className="voice-bar" aria-label="Hands-free voice">
-        <div className="microphone-settings">
-          <label htmlFor="microphone-input">Microphone</label>
-          <select id="microphone-input" value={selectedInput?.id ?? microphone?.id ?? ""}
-            disabled={discovering} onChange={event => chooseInput(event.target.value)}>
+          {MODE_META[mode].label}
+        </button>
+      ))}
+    </nav>
+  );
+
+  const micStatusLabel =
+    listenState === "opening"
+      ? "Opening microphone…"
+      : listenState === "off"
+        ? "Microphone off"
+        : listenState === "hearing"
+          ? "Hearing you…"
+          : transcribing
+            ? "Transcribing…"
+            : listeningHint || (addressed ? "Listening for “Hey AMOS”" : "Listening");
+
+  const micButton = (
+    <button
+      className={`mic ${listenState}`}
+      onClick={() => void toggleMic()}
+      disabled={discovering || busy || (!listener.current?.on && connection !== "open")}
+      title={listenState === "off" ? "Talk to AMOS hands-free" : "Stop listening"}
+      aria-pressed={listenState !== "off"}
+    >
+      {listenState === "off" ? "Talk" : "Stop listening"}
+      {listenState !== "off" && (
+        <span className="level" aria-hidden="true">
+          <span style={{ width: `${Math.min(100, Math.round(level * 1200))}%` }} />
+        </span>
+      )}
+    </button>
+  );
+
+  const audioPopover = (
+    <div className="audio-popover-wrap" ref={audioWrapRef}>
+      <button
+        type="button"
+        className={`audio-trigger ${audioOpen ? "active" : ""}`}
+        aria-expanded={audioOpen}
+        aria-label="Voice and audio settings"
+        title="Voice, speed & microphone settings"
+        onClick={() => setAudioOpen(openState => !openState)}
+      >
+        Audio · {voices[voice]?.split(" ")[0] || voice}
+      </button>
+      <section className="voice-popover" aria-label="Hands-free voice" hidden={!audioOpen}>
+        <div className="popover-header">
+          <strong>Voice & Microphone</strong>
+          <span className={`status-pill status-mic-${listenState}`}>{micStatusLabel}</span>
+        </div>
+
+        <div className="popover-group">
+          <label htmlFor="assistant-voice-select">Assistant voice</label>
+          <div className="popover-inline-row">
+            <select
+              id="assistant-voice-select"
+              aria-label="Assistant voice"
+              title="Voice for the next reply"
+              value={voice}
+              disabled={busy}
+              onChange={(e) => void chooseVoice(e.target.value as Voice)}
+            >
+              {Object.entries(voices).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+            </select>
+            <label className="switch">
+              <input type="checkbox" checked={speak} onChange={toggleSpeak} />
+              <span>Speak replies</span>
+            </label>
+          </div>
+        </div>
+
+        <div className="popover-group voice-speed">
+          <div className="popover-label-row">
+            <label htmlFor="voice-speed">Speaking speed · {conversationRate.toFixed(2)}×</label>
+            <button
+              type="button"
+              className="quiet"
+              disabled={speechRate === null}
+              onClick={() => {
+                localStorage.removeItem("amos.desktop.speech-rate");
+                setSpeechRate(null);
+              }}
+            >
+              Use voice default
+            </button>
+          </div>
+          <input
+            id="voice-speed"
+            type="range"
+            min="0.75"
+            max="1.5"
+            step="0.05"
+            value={conversationRate}
+            aria-valuetext={conversationRate.toFixed(2) + " times normal"}
+            onChange={event => {
+              const rate = event.currentTarget.valueAsNumber;
+              localStorage.setItem("amos.desktop.speech-rate", String(rate));
+              setSpeechRate(rate);
+            }}
+          />
+        </div>
+
+        <div className="popover-group microphone-settings">
+          <div className="popover-label-row">
+            <label htmlFor="microphone-input">Microphone</label>
+            <button
+              type="button"
+              className="quiet"
+              disabled={discovering || listenState === "opening"}
+              onClick={discoverInputs}
+            >
+              {discovering ? "Finding microphones…" : "Refresh microphones"}
+            </button>
+          </div>
+          <select
+            id="microphone-input"
+            value={selectedInput?.id ?? microphone?.id ?? ""}
+            disabled={discovering}
+            onChange={event => chooseInput(event.target.value)}
+          >
             <option value="">System default</option>
             {microphone && !selectedInput && <option value={microphone.id}>{microphone.label || "Saved microphone"} (saved)</option>}
             {inputs.map((device, index) => <option key={device.id} value={device.id}>{device.label || `Microphone ${index + 1}`}</option>)}
           </select>
-          <button className="quiet" disabled={discovering || listenState === "opening"} onClick={discoverInputs}>
-            {discovering ? "Finding microphones…" : "Refresh microphones"}
-          </button>
+          {activeInput && <p className="fine">Using {activeInput}</p>}
         </div>
-        <div className="voice-speed">
-          <label htmlFor="voice-speed">Speaking speed · {conversationRate.toFixed(2)}×</label>
-          <input id="voice-speed" type="range" min="0.75" max="1.5" step="0.05" value={conversationRate}
-            aria-valuetext={conversationRate.toFixed(2) + " times normal"} onChange={event => {
-              const rate = event.currentTarget.valueAsNumber;
-              localStorage.setItem("amos.desktop.speech-rate", String(rate));
-              setSpeechRate(rate);
-            }} />
-          <button className="quiet" disabled={speechRate === null} onClick={() => {
-            localStorage.removeItem("amos.desktop.speech-rate");
-            setSpeechRate(null);
-          }}>Use voice default</button>
+
+        <div className="popover-group">
+          <label className="switch">
+            <input
+              type="checkbox"
+              checked={addressed}
+              onChange={e => {
+                const next = e.target.checked;
+                micEpoch.current++;
+                followUps.current.reset();
+                speechStartedAt.current = 0;
+                setTranscribing(false);
+                setAddressed(next);
+                localStorage.setItem("amos.desktop.addressed", String(next));
+              }}
+            />
+            <span>Start with “Hey AMOS”</span>
+          </label>
+          <p className="fine">
+            {listenState === "off"
+              ? "Press Talk to listen hands-free."
+              : "Say “AMOS, stop listening” anytime to release the microphone."}
+          </p>
+          {micFeedback && <p className="mic-feedback" role="status">{micFeedback}</p>}
         </div>
-        <div>
-          <strong role="status">{listenState === "opening" ? "Opening microphone…" : listenState === "off" ? "Microphone off" : listenState === "hearing" ? "Hearing you…" : transcribing ? "Transcribing…" : listeningHint || (addressed ? "Listening for “Hey AMOS”" : "Listening")}</strong>
-          {activeInput && <p>Using {activeInput}</p>}
-          {micFeedback && <p role="status">{micFeedback}</p>}
-          <p>{listenState === "off" ? "Start Talk to use your microphone." : "AMOS transcribes detected speech while Talk is on. Say “AMOS, stop listening” to end."}</p>
-        </div>
-        <label><input type="checkbox" checked={addressed} onChange={e => {
-          const next = e.target.checked; micEpoch.current++; followUps.current.reset(); speechStartedAt.current = 0; setTranscribing(false);
-          setAddressed(next); localStorage.setItem("amos.desktop.addressed", String(next));
-        }} /> Start with “Hey AMOS”</label>
-      </section>;
+      </section>
+    </div>
+  );
+
+  const liveVoiceBanner = (listenState !== "off" || !!micFeedback) && (
+    <div className={`live-voice-strip state-${listenState}`} role="status">
+      <span className="voice-pulse" aria-hidden="true" />
+      <strong>{micStatusLabel}</strong>
+      {activeInput && <span className="fine">· {activeInput}</span>}
+      {micFeedback && <span className="voice-strip-feedback">{micFeedback}</span>}
+    </div>
+  );
+
   const live = connection === "open" || (!stream && (connection === "reconnecting" || connection === "retrying"));
+
+  const connectionBadge = (() => {
+    if (connection === "open") return <span className="conn-pill conn-open"><span className="conn-dot" />Live</span>;
+    if (connection === "connecting" || connection === "reconnecting" || connection === "retrying" || busy) {
+      return <span className="conn-pill conn-connecting"><span className="conn-dot" />Connecting…</span>;
+    }
+    if (view === "coding" && signedIn === false) {
+      return <span className="conn-pill conn-local"><span className="conn-dot" />Local only</span>;
+    }
+    return <span className="conn-pill conn-idle"><span className="conn-dot" />Offline</span>;
+  })();
+
   const conversationLog = (
       <section className="log" aria-live="polite">
         {shared && <SharedThread key={shared.session_id} session={shared} onCursor={recordCursor} onRevoked={revoke} />}
-        {shared && replying && <p className="meta">AMOS is replying…</p>}
+        {shared && replying && (
+          <div className="thinking-indicator" role="status">
+            <span className="thinking-dot" />
+            <span>AMOS is replying…</span>
+          </div>
+        )}
         {items.length === 0 && !shared && (
           <div className="empty">
-            <p>{live ? listenState === "off" ? "Press Talk and speak, or type below." : "You can also type below." : busy ? "Connecting…" : "Not connected."}</p>
+            <div className="empty-monogram" aria-hidden="true">A</div>
+            <p className="empty-headline">
+              {live
+                ? listenState === "off"
+                  ? "Press Talk and speak, or type below."
+                  : "Listening — speak naturally or type below."
+                : busy
+                  ? "Connecting to AMOS…"
+                  : "Session disconnected."}
+            </p>
             {!live && !busy && <button onClick={() => void startConversation()}>Try again</button>}
           </div>
         )}
@@ -784,23 +985,31 @@ export default function App() {
             case "reply":
               return (
                 <div key={item.key} className="reply">
+                  <span className="reply-role">AMOS</span>
                   <Markdown text={item.text} />
                   {item.status && item.status !== "completed" && <span className="meta">{item.status}</span>}
                 </div>
               );
             case "activity":
               return (
-                <p key={item.key} className="activity">
-                  {item.label}
-                  {item.status === undefined ? "…" : item.status === "done" ? "" : item.status === "needs_approval" ? " — waiting for you" : " — that did not work"}
-                </p>
+                <div key={item.key} className={`activity-pill ${item.status ? `activity-${item.status}` : "activity-running"}`}>
+                  <span className="activity-dot" aria-hidden="true" />
+                  <span className="activity">
+                    {item.label}
+                    {item.status === undefined ? "…" : item.status === "done" ? "" : item.status === "needs_approval" ? " — waiting for you" : " — that did not work"}
+                  </span>
+                </div>
               );
             case "approval":
               return (
-                <div key={item.key} className="card">
-                  <p>{item.sentence}</p>
+                <div key={item.key} className={`card approval-card approval-${item.state}`}>
+                  <div className="approval-eyebrow">
+                    <span className="approval-shield" aria-hidden="true">◆</span>
+                    <span>GOVERNED ACTION · HARDWARE KEY APPROVAL</span>
+                  </div>
+                  <p className="approval-sentence">{item.sentence}</p>
                   {item.state === "done" ? (
-                    <p className="meta">{OUTCOME_WORDS[item.outcome ?? ""] ?? item.outcome}</p>
+                    <p className="meta approval-outcome">{OUTCOME_WORDS[item.outcome ?? ""] ?? item.outcome}</p>
                   ) : (
                     <div className="row">
                       <button className="primary" disabled={item.state === "deciding"} onClick={() => decide(item.key, true)}>
@@ -815,8 +1024,9 @@ export default function App() {
               );
             case "question":
               return (
-                <div key={item.key} className="card">
-                  <p>{item.question}</p>
+                <div key={item.key} className="card question-card">
+                  <span className="eyebrow">CLARIFICATION NEEDED</span>
+                  <p className="question-prompt">{item.question}</p>
                   {item.answered ? (
                     <p className="meta">You chose: {item.answered}</p>
                   ) : (
@@ -833,7 +1043,10 @@ export default function App() {
             case "display":
               return (
                 <div key={item.key} className="card document">
-                  <h3>{item.title}</h3>
+                  <div className="document-header">
+                    <span className="eyebrow">ARTIFACT</span>
+                    <h3>{item.title}</h3>
+                  </div>
                   {item.block === "html" ? (
                     <iframe sandbox="" srcDoc={item.text} title={item.title} />
                   ) : (
@@ -843,35 +1056,47 @@ export default function App() {
               );
             case "attached":
               return (
-                <div key={item.key} className="activity">
-                  Attached {item.name} ({item.fileKind})
-                  {item.warnings.map((warning) => (
-                    <p key={warning} className="meta">{warning}</p>
-                  ))}
+                <div key={item.key} className="activity-pill activity-done">
+                  <span className="activity-dot" aria-hidden="true" />
+                  <div className="activity">
+                    Attached <strong>{item.name}</strong> ({item.fileKind})
+                    {item.warnings.map((warning) => (
+                      <p key={warning} className="meta">{warning}</p>
+                    ))}
+                  </div>
                 </div>
               );
             case "made":
               return (
                 <div key={item.key} className="card file">
-                  <span>{item.name} · {bytesLabel(item.bytes)}</span>
+                  <div className="file-info">
+                    <span className="eyebrow">GENERATED FILE</span>
+                    <strong>{item.name}</strong>
+                    <span className="fine">{bytesLabel(item.bytes)}</span>
+                  </div>
                   <button onClick={() => download(item.fileId, item.name)}>Save…</button>
                 </div>
               );
             case "work":
               return (
-                <p key={item.key} className="activity">
-                  <strong>{item.title}</strong> — {item.sentence}
-                </p>
+                <div key={item.key} className="work-pill">
+                  <span className="activity-dot" aria-hidden="true" />
+                  <p className="activity">
+                    <strong>{item.title}</strong> — {item.sentence}
+                  </p>
+                </div>
               );
             case "note":
-              return <p key={item.key} className={item.error ? "error" : "meta"}>{item.text}</p>;
+              return <p key={item.key} className={item.error ? "note-banner error" : "meta status-line"}>{item.text}</p>;
           }
         })}
         <div ref={bottom} />
       </section>
   );
+
   const companySwitcher = signedIn && tenants.length > 1 ? (
     <select
+      className="company-select"
       aria-label="Switch company"
       title="Switch active company"
       value={shared?.tenant_id || activeTenantId || tenants[0]?.tenant_id || ""}
@@ -887,89 +1112,198 @@ export default function App() {
   ) : null;
 
   const codingError = error && !isCodingStreamFallbackError(error) ? error : null;
-  const codingPage = codingOpened && <main className="app" hidden={view !== "coding"}>
-    {view === "coding" && <header>{nav}{companySwitcher}{micButton}</header>}
-    {codingError && <p className="error" role="alert">{codingError}</p>}
-    <Coding task={codingDraft} setTask={setCodingDraft} />
-    {view === "coding" && <details className="coding-conversation" open><summary>Coding conversation</summary>
-      {signedIn ? <>
-        {codingStreamPending && (
-          <p className="meta" role="status">
-            Shared cross-device Coding sync is initializing; your session and local coding workspace are ready.
-          </p>
+  const codingCompanyLabel = resolveCompanyDisplayName(shared, tenants, activeTenantId, activeTenantName);
+
+  const codingPage = codingOpened && (
+    <main className="app" hidden={view !== "coding"}>
+      {view === "coding" && (
+        <header className="shell-header">
+          <div className="shell-brand">
+            <span className="brand-mark" aria-hidden="true">A</span>
+            <div className="shell-scope">
+              <strong>{codingCompanyLabel ? `Coding · ${codingCompanyLabel}` : "Coding"}</strong>
+              {connectionBadge}
+            </div>
+            {companySwitcher}
+          </div>
+
+          {nav(false)}
+
+          <div className="controls">
+            {audioPopover}
+            <button
+              type="button"
+              className="quiet"
+              aria-pressed={codingChatOpen}
+              onClick={() => setCodingChatOpen(openState => !openState)}
+            >
+              {codingChatOpen ? "Hide chat" : "Show chat"}
+            </button>
+            {signedIn && (
+              <button className="quiet" onClick={signOut}>
+                Sign out
+              </button>
+            )}
+          </div>
+        </header>
+      )}
+      {codingError && <div className="banner error" role="alert">{codingError}</div>}
+
+      <div className={`coding-cockpit ${codingChatOpen ? "with-assistant" : "full-workspace"}`}>
+        <div className="coding-main-pane">
+          <Coding task={codingDraft} setTask={setCodingDraft} />
+        </div>
+
+        {view === "coding" && (
+          <aside className="coding-side-pane coding-conversation" hidden={!codingChatOpen} aria-label="Coding conversation">
+            <div className="side-pane-header">
+              <div>
+                <span className="eyebrow">OPERATOR THREAD</span>
+                <strong>Coding assistant</strong>
+              </div>
+              {micButton}
+            </div>
+
+            {signedIn ? (
+              <>
+                {codingStreamPending && (
+                  <p className="meta sync-notice" role="status">
+                    Shared cross-device Coding sync is initializing; your session and local coding workspace are ready.
+                  </p>
+                )}
+                {conversationLog}
+                {liveVoiceBanner}
+                <form
+                  className="side-composer"
+                  onSubmit={event => {
+                    event.preventDefault();
+                    void submit();
+                  }}
+                >
+                  <textarea
+                    aria-label="Message AMOS in Coding"
+                    disabled={!live}
+                    rows={2}
+                    placeholder={live ? "Coordinate with AMOS while jobs run…" : "Connecting…"}
+                    value={draft}
+                    onChange={e => setDraft(e.target.value)}
+                    onKeyDown={e => {
+                      if (e.key === "Enter" && !e.shiftKey) {
+                        e.preventDefault();
+                        void submit();
+                      }
+                    }}
+                  />
+                  {replying || audioPlaying ? (
+                    <button type="button" onClick={() => void stopReply()}>Stop</button>
+                  ) : (
+                    <button className="primary" disabled={!draft.trim() || connection !== "open"}>Send</button>
+                  )}
+                </form>
+              </>
+            ) : signedIn === false ? (
+              <div className="side-signin-card">
+                <p className="fine">Sign in to coordinate with AMOS across desktop and iPhone while local jobs run.</p>
+                <button className="primary" disabled={busy} onClick={signIn}>Sign in to chat</button>
+              </div>
+            ) : busy ? (
+              <div className="side-signin-card"><p className="fine">Connecting…</p></div>
+            ) : (
+              <div className="side-signin-card"><button onClick={openCoding}>Try again</button></div>
+            )}
+          </aside>
         )}
-        {conversationLog}
-        <form onSubmit={event => {event.preventDefault(); void submit();}}>
-          <input aria-label="Message AMOS in Coding" disabled={!live} value={draft} onChange={e => setDraft(e.target.value)} />
-          <button disabled={!draft.trim() || connection !== "open"}>Send</button>
-        </form>
-      </> : signedIn === false ? <button disabled={busy} onClick={signIn}>Sign in to chat</button>
-        : busy ? <p>Connecting…</p> : <button onClick={openCoding}>Try again</button>}
-    </details>}
-    {view === "coding" && <details className="coding-voice"><summary>Voice · {listenState === "off" ? "microphone off" : listeningHint || listenState}</summary>
-      {voiceSettings}
-      <label><input type="checkbox" checked={speak} onChange={toggleSpeak} /> Speak replies</label>
-      <select aria-label="Assistant voice" value={voice} onChange={e => void chooseVoice(e.target.value as Voice)}>
-        {Object.entries(voices).map(([id,label]) => <option key={id} value={id}>{label}</option>)}
-      </select>
-    </details>}
-  </main>;
+      </div>
+    </main>
+  );
 
   function conversationPage() {
     if (view === "coding") return null;
-    if (view === "launch") return <main className="center">
-      <div className="welcome home-panel"><h1>Choose a mode</h1>{nav}
-        <p className="fine">AMOS can recall your conversations across all three modes in this account.</p>
-      </div>
-    </main>;
-
-    if (signedIn === null) return <main className="center"><div className="welcome">
-      <p>{busy ? "Opening hosted conversation…" : "Hosted conversation could not be opened."}</p>
-      {error && <p className="error">{error}</p>}
-      {!busy && <button onClick={() => void openConversation(stream)}>Try again</button>}
-      <button onClick={() => { pendingTalk.current = false; setView("launch"); }}>Choose mode</button>
-      <button onClick={openCoding}>Coding</button>
-    </div></main>;
-
-    if (!signedIn) {
+    if (view === "launch") {
       return (
-        <main className="center">
-          <div className="welcome">
-            <h1>AMOS</h1>
-            <p>Your right hand for running the company. Sign in to talk, or start a local coding job.</p>
-            <button className="primary" disabled={busy} onClick={signIn}>
-              {busy ? "Finish signing in in your browser…" : "Sign in"}
-            </button>
-            <button onClick={openCoding}>Coding · no cloud sign-in needed</button>
-            <button onClick={() => { pendingTalk.current = false; setView("launch"); }}>Choose mode</button>
-            {error && <p className="error">{error}</p>}
-            <p className="fine">
-              Signing in also sets up this computer to approve steps for you. The approval key stays on this
-              computer.
+        <main className="center launch-canvas">
+          <div className="welcome home-panel">
+            <div className="launch-brand-row">
+              <span className="brand-mark large" aria-hidden="true">A</span>
+              <div>
+                <span className="eyebrow">AMOS OPERATOR WORKSTATION</span>
+                <h1>Where are we working?</h1>
+              </div>
+            </div>
+            <p className="launch-lead">
+              Select a workspace below. Voice continuity, learned company procedures, and hardware-signed approvals travel seamlessly across modes.
+            </p>
+            {nav(true)}
+            <p className="fine launch-footer">
+              Tip: Switch modes anytime with <kbd>⌘1</kbd> Home, <kbd>⌘2</kbd> Work, or <kbd>⌘3</kbd> Coding — or say “Hey AMOS, switch to work mode.”
             </p>
           </div>
         </main>
       );
     }
 
+    if (signedIn === null) {
+      return (
+        <main className="center launch-canvas">
+          <div className="welcome auth-panel">
+            <span className="brand-mark large" aria-hidden="true">A</span>
+            <h2>{busy ? "Opening hosted workspace…" : "Workspace unavailable"}</h2>
+            <p className="fine">{busy ? "Verifying credentials and establishing encrypted continuity stream." : "Hosted conversation could not be opened."}</p>
+            {error && <p className="error">{error}</p>}
+            <div className="auth-actions">
+              {!busy && <button className="primary" onClick={() => void openConversation(stream)}>Try again</button>}
+              <button onClick={() => { pendingTalk.current = false; setView("launch"); }}>Choose mode</button>
+              <button onClick={openCoding}>Coding</button>
+            </div>
+          </div>
+        </main>
+      );
+    }
 
+    if (!signedIn) {
+      return (
+        <main className="center launch-canvas">
+          <div className="welcome auth-panel">
+            <span className="brand-mark large" aria-hidden="true">A</span>
+            <span className="eyebrow">GOVERNED COMPANY BRAIN</span>
+            <h1>AMOS</h1>
+            <p>Your right hand for running the business. Sign in to talk across devices, or launch a local coding worker immediately.</p>
+            <div className="auth-actions-stack">
+              <button className="primary" disabled={busy} onClick={signIn}>
+                {busy ? "Finish signing in in your browser…" : "Sign in"}
+              </button>
+              <div className="row center-row">
+                <button onClick={openCoding}>Coding · no cloud sign-in needed</button>
+                <button className="quiet" onClick={() => { pendingTalk.current = false; setView("launch"); }}>Choose mode</button>
+              </div>
+            </div>
+            {error && <p className="error">{error}</p>}
+            <p className="fine auth-footnote">
+              Signing in provisions an Ed25519 approval key bound strictly to this computer for governed actions.
+            </p>
+          </div>
+        </main>
+      );
+    }
 
     return (
       <main className="app">
-        <header>
-          <strong>{formatConversationHeader(stream, shared, tenants, activeTenantId, activeTenantName)}</strong>
-          <div className="controls">
-            {nav}
+        <header className="shell-header">
+          <div className="shell-brand">
+            <span className="brand-mark" aria-hidden="true">A</span>
+            <div className="shell-scope">
+              <strong>{formatConversationHeader(stream, shared, tenants, activeTenantId, activeTenantName)}</strong>
+              {connectionBadge}
+            </div>
             {stream === "company" && companySwitcher}
-            <label className="switch">
-              <input type="checkbox" checked={speak} onChange={toggleSpeak} /> Speak replies
-            </label>
-            <select aria-label="Assistant voice" title="Voice for the next reply" value={voice} disabled={busy}
-              onChange={(e) => void chooseVoice(e.target.value as Voice)}>
-              {Object.entries(voices).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
-            </select>
+          </div>
 
+          {nav(false)}
+
+          <div className="controls">
             <select
+              className="model-select"
+              aria-label="Model tier"
               value={model}
               disabled={busy}
               title="Changing the model starts a new conversation"
@@ -978,7 +1312,12 @@ export default function App() {
               <option value="included">Included model</option>
               <option value="frontier">Frontier model</option>
             </select>
-            <button onClick={() => { if (shared) clearAfter.current = sharedCursor; void startConversation(); }} disabled={busy || (!!shared && !sharedCursor)}>
+            {audioPopover}
+            <button
+              className="quiet"
+              onClick={() => { if (shared) clearAfter.current = sharedCursor; void startConversation(); }}
+              disabled={busy || (!!shared && !sharedCursor)}
+            >
               {stream ? "Clear context" : "New conversation"}
             </button>
             <button className="quiet" onClick={signOut}>
@@ -986,37 +1325,40 @@ export default function App() {
             </button>
           </div>
         </header>
-        {connection === "reconnecting" && <div className="banner">Reconnecting…</div>}
+
+        {connection === "reconnecting" && <div className="banner">Reconnecting to AMOS…</div>}
         {error && <div className="banner error">{error}</div>}
 
         {conversationLog}
 
-        {voiceSettings}
-        <footer>
-          {micButton}
-          <button className="quiet" onClick={attach} disabled={!live} title="Attach a file">
-            Attach
-          </button>
-          <textarea
-            value={draft}
-            placeholder={live ? "Ask or tell AMOS something" : "Connecting…"}
-            disabled={!live}
-            rows={2}
-            onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                void submit();
-              }
-            }}
-          />
-          {replying || audioPlaying ? (
-            <button onClick={stopReply}>Stop</button>
-          ) : (
-            <button className="primary" onClick={submit} disabled={!live || !draft.trim()}>
-              Send
+        {liveVoiceBanner}
+        <footer className="composer-bar">
+          <div className="composer-inner">
+            {micButton}
+            <button className="quiet attach-btn" onClick={attach} disabled={!live} title="Attach a file">
+              Attach
             </button>
-          )}
+            <textarea
+              value={draft}
+              placeholder={live ? "Ask or tell AMOS something…" : "Connecting…"}
+              disabled={!live}
+              rows={2}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  void submit();
+                }
+              }}
+            />
+            {replying || audioPlaying ? (
+              <button onClick={() => void stopReply()}>Stop</button>
+            ) : (
+              <button className="primary send-btn" onClick={submit} disabled={!live || !draft.trim()}>
+                Send
+              </button>
+            )}
+          </div>
         </footer>
       </main>
     );

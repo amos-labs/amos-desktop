@@ -12,6 +12,7 @@ export function SharedThread({session, onRevoked, onCursor}: {
   const [confirm, setConfirm] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [ready, setReady] = useState(false);
+
   useEffect(() => {
     let live = true;
     let fetching = false;
@@ -69,18 +70,52 @@ export function SharedThread({session, onRevoked, onCursor}: {
   }
 
   return <>
-    {status && <p role="status" className="meta">{status}</p>}
-    {ready && jobs.length > 0 && <details><summary>Workstation jobs ({jobs.length})</summary>{jobs.map(job =>
-      <p key={job.device_id + job.job_id}>{job.title || job.job_id} · {job.status} · <time dateTime={job.reported_at}>{new Date(job.reported_at).toLocaleString()}</time></p>
-    )}</details>}
-    {ready && visibleMessages(journal).map(row => <div className={row.kind === "user" ? "me" : "reply"} key={row.event_id}>
-      {row.kind === "user" && row.supersedes && <small>Amends an earlier message</small>}
-      {row.kind === "user" ? <p>{row.text}</p> : <Markdown text={row.text ?? ""} />}
-      {confirm === row.event_id ? <>
-        <span>Forget this message on all linked devices?</span>
-        <button disabled={saving} onClick={() => void forget(row.event_id)}>Confirm forget</button>
-        <button disabled={saving} onClick={() => setConfirm(null)}>Cancel</button>
-      </> : <button className="quiet" onClick={() => setConfirm(row.event_id)}>Forget</button>}
-    </div>)}
+    {status && <p role="status" className="meta status-line">{status}</p>}
+    {ready && jobs.length > 0 && (
+      <details className="shared-jobs-banner">
+        <summary>
+          <span className="jobs-dot" aria-hidden="true" />
+          Workstation jobs ({jobs.length})
+        </summary>
+        <div className="shared-jobs-list">
+          {jobs.map(job => (
+            <div className="shared-job-row" key={job.device_id + job.job_id}>
+              <span className="shared-job-title">{job.title || job.job_id}</span>
+              <span className={`status-pill status-${job.status}`}>{job.status}</span>
+              <time className="fine" dateTime={job.reported_at}>{new Date(job.reported_at).toLocaleString()}</time>
+            </div>
+          ))}
+        </div>
+      </details>
+    )}
+    {ready && visibleMessages(journal).map(row => (
+      <div
+        className={`msg-row ${row.kind === "user" ? "msg-user" : "msg-assistant"}${confirm === row.event_id ? " msg-confirming" : ""}`}
+        key={row.event_id}
+      >
+        {row.kind === "user" ? (
+          <div className="me">
+            {row.supersedes && <small className="amended-badge">Amends an earlier message</small>}
+            <p>{row.text}</p>
+          </div>
+        ) : (
+          <div className="reply">
+            <span className="reply-role">AMOS</span>
+            <Markdown text={row.text ?? ""} />
+          </div>
+        )}
+        {confirm === row.event_id ? (
+          <div className="forget-confirm">
+            <span>Forget this message on all linked devices?</span>
+            <button className="danger-btn" disabled={saving} onClick={() => void forget(row.event_id)}>Confirm forget</button>
+            <button className="quiet" disabled={saving} onClick={() => setConfirm(null)}>Cancel</button>
+          </div>
+        ) : (
+          <div className="msg-actions">
+            <button className="quiet forget-btn" onClick={() => setConfirm(row.event_id)}>Forget</button>
+          </div>
+        )}
+      </div>
+    ))}
   </>;
 }
