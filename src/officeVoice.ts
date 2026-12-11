@@ -1,9 +1,33 @@
 export const voices = { Amos: "Amos", Ames: "Ames", Ryan: "Ryan", af_bella: "Bella", bm_george: "George" } as const;
 export type Voice = keyof typeof voices;
-type SpeechAction =
+export type SpeechAction =
   | { kind: "ignore" | "wake" | "stop" | "coding" | "home" | "work" }
   | { kind: "message" | "codingDraft"; text: string }
   | { kind: "voice"; voice: Voice };
+
+export type BargeInSnapshot = {
+  /** When the microphone started listening (ms, performance clock). */
+  startedAt: number;
+  hold: object | null;
+  responseId: string | null;
+  heardIndex: number;
+  wasSpeakingOrReplying: boolean;
+};
+
+export type TranscriptResult = {
+  heard?: boolean;
+  text?: string;
+};
+
+export type BargeInResolution = {
+  kind: "action" | "empty" | "ignore";
+  action: SpeechAction | null;
+  interrupt: boolean;
+  discardResponseId: string | null;
+  playbackInterrupted: { response_id: string; through_index: number } | null;
+  cancelResponse: boolean;
+  releaseHold: boolean;
+};
 
 export function speechAction(transcript: string, addressedOnly: boolean): SpeechAction {
   const words = transcript.trim();
@@ -27,6 +51,71 @@ export function speechAction(transcript: string, addressedOnly: boolean): Speech
     }
   }
   return { kind: "message", text };
+}
+
+/**
+ * An utterance needs "Hey AMOS" again only when the user is not already
+ * mid-conversation with AMOS. Utterances that began while AMOS was speaking
+ * or actively replying (barge-in) are treated as addressed conversational
+ * turns without a wake phrase, even before the post-audio follow-up window
+ * opens in VoiceFollowUp.
+ */
+export function shouldRequireWakePhrase(addressedOnly: boolean, followUpAllowed: boolean, bargeIn: boolean): boolean {
+  return addressedOnly && !followUpAllowed && !bargeIn;
+}
+
+/**
+ * Pure barge-in resolution used by the voice pipeline. Decides whether a
+ * transcribed utterance is an empty false start, ignorable background noise,
+ * or an addressed action, and whether the in-flight reply must be interrupted
+ * (discard + playback.interrupted + optional response.cancel) or whether the
+ * suspended AudioContext hold should be released so AMOS resumes talking.
+ */
+export function resolveBargeInInterruption({ snapshot, transcript, addressedOnly, followUpAllowed, stillReplying }: {
+  snapshot: BargeInSnapshot;
+  transcript: TranscriptResult;
+  addressedOnly: boolean;
+  followUpAllowed: boolean;
+  stillReplying: boolean;
+}): BargeInResolution {
+  const text = transcript.text ?? "";
+  if (!transcript.heard || !text.trim()) {
+    return {
+      kind: "empty",
+      action: null,
+      interrupt: false,
+      discardResponseId: null,
+      playbackInterrupted: null,
+      cancelResponse: false,
+      releaseHold: true,
+    };
+  }
+  const requireWake = shouldRequireWakePhrase(addressedOnly, followUpAllowed, snapshot.wasSpeakingOrReplying);
+  const action = speechAction(text, requireWake);
+  if (action.kind === "ignore") {
+    return {
+      kind: "ignore",
+      action,
+      interrupt: false,
+      discardResponseId: null,
+      playbackInterrupted: null,
+      cancelResponse: false,
+      releaseHold: true,
+    };
+  }
+  const interrupt = snapshot.wasSpeakingOrReplying || snapshot.hold !== null;
+  return {
+    kind: "action",
+    action,
+    interrupt,
+    discardResponseId: interrupt ? snapshot.responseId : null,
+    playbackInterrupted: interrupt && snapshot.responseId
+      ? { response_id: snapshot.responseId, through_index: snapshot.heardIndex }
+      : null,
+    // The "stop" command already sends response.cancel itself; do not double-send.
+    cancelResponse: interrupt && stillReplying && action.kind !== "stop",
+    releaseHold: !interrupt,
+  };
 }
 
 // A spoken invitation can open one follow-up. Typed turns and unrelated

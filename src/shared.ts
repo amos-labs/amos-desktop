@@ -96,3 +96,132 @@ export function visibleMessages(journal: ReturnType<typeof emptyJournal>) {
   const replaced = new Set(rows.filter(row => row.kind === "assistant" && row.supersedes).map(row => row.supersedes));
   return rows.filter(row => !replaced.has(row.event_id));
 }
+
+export type LiveConversationItem = {
+  kind: string;
+  key: string;
+  text?: string;
+  status?: string;
+  priorSharedIds?: ReadonlySet<string> | readonly string[];
+};
+
+function normalizeLiveText(text: string | undefined): string {
+  return (text ?? "").trim().replace(/\s+/g, " ");
+}
+
+/**
+ * Find the earliest persisted SharedThread event that already represents a
+ * local optimistic item, consuming each event at most once so two identical
+ * local items pair one-for-one with two persisted events. Events already
+ * present when the item was created (priorSharedIds) can never match.
+ */
+export function matchLiveConversationEvent(
+  sharedMessages: readonly SharedEvent[],
+  expectedKind: string,
+  normalizedText: string,
+  consumedEventIds: ReadonlySet<string>,
+  priorSharedIds?: ReadonlySet<string> | readonly string[],
+): SharedEvent | undefined {
+  const prior = priorSharedIds instanceof Set
+    ? priorSharedIds
+    : new Set(priorSharedIds ?? []);
+  return sharedMessages.find(event =>
+    event.kind === expectedKind &&
+    !consumedEventIds.has(event.event_id) &&
+    !prior.has(event.event_id) &&
+    normalizeLiveText(event.text) === normalizedText,
+  );
+}
+
+/**
+ * Remove local optimistic items that SharedThread has already persisted, so
+ * the same turn never renders twice. Pure: returns the exact same array
+ * reference when nothing is pruned (and when the input is empty), so callers
+ * can rely on React state identity to skip redundant re-renders and scroll
+ * effects during unchanged 2.5s polls. Events already present when the item
+ * was created (priorSharedIds) can never match; consumed event ids are tracked
+ * one-for-one, so two identical local items pair with two persisted events.
+ */
+export function prunePersistedLiveItems<T extends LiveConversationItem>(
+  items: T[],
+  sharedMessages: readonly SharedEvent[],
+): T[] {
+  if (items.length === 0) return items;
+  const consumedEventIds = new Set<string>();
+  const kept: T[] = [];
+  let pruned = false;
+  for (const item of items) {
+    if (item.kind !== "me" && item.kind !== "reply") {
+      kept.push(item);
+      continue;
+    }
+    if (item.kind === "reply" && item.status === undefined) {
+      kept.push(item); // Streaming replies (no status yet) are never dropped.
+      continue;
+    }
+    const expectedKind = item.kind === "me" ? "user" : "assistant";
+    const match = matchLiveConversationEvent(
+      sharedMessages,
+      expectedKind,
+      normalizeLiveText(item.text),
+      consumedEventIds,
+      item.priorSharedIds,
+    );
+    if (match) {
+      consumedEventIds.add(match.event_id);
+      pruned = true;
+      continue; // Persisted copy is already visible in SharedThread.
+    }
+    kept.push(item);
+  }
+  return pruned ? kept : items;
+}
+
+/**
+ * Which local log items must render live next to SharedThread.
+ *
+ * In shared Home/Work mode, optimistic local "me" and streaming "reply"
+ * items are hidden once the SharedThread has persisted the matching
+ * "user"/"assistant" event, so the same turn never renders twice while
+ * tokens are still streaming. Empty "reply" bubbles (before the first
+ * response.text.delta) are omitted so SharedThread's own
+ * "AMOS is replying…" placeholder is not duplicated. Events already
+ * present when the local item was created (priorSharedIds) can never
+ * consume it, so repeated identical messages stay visible until a new
+ * persisted event arrives.
+ */
+export function pendingLiveConversationItems<T extends LiveConversationItem>(
+  items: readonly T[],
+  sharedMessages: readonly SharedEvent[],
+  sharedActive: boolean,
+): T[] {
+  if (!sharedActive) return [...items];
+  const consumedEventIds = new Set<string>();
+  const kept: T[] = [];
+  for (const item of items) {
+    if (item.kind !== "me" && item.kind !== "reply") {
+      kept.push(item);
+      continue;
+    }
+    if (item.kind === "reply" && !(item.text && item.text.length > 0)) continue;
+    const expectedKind = item.kind === "me" ? "user" : "assistant";
+    const match = matchLiveConversationEvent(
+      sharedMessages,
+      expectedKind,
+      normalizeLiveText(item.text),
+      consumedEventIds,
+      item.priorSharedIds,
+    );
+    if (match) {
+      consumedEventIds.add(match.event_id);
+      continue; // Persisted copy is already visible in SharedThread.
+    }
+    kept.push(item);
+  }
+  return kept;
+}
+
+/** True once streaming reply text has started arriving (hides "AMOS is replying…"). */
+export function hasStreamingReplyText(items: readonly LiveConversationItem[]): boolean {
+  return items.some(item => item.kind === "reply" && !item.status && Boolean(item.text && item.text.length > 0));
+}

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { speechAction, VoiceFollowUp } from "../src/officeVoice.ts";
+import { resolveBargeInInterruption, shouldRequireWakePhrase, speechAction, VoiceFollowUp } from "../src/officeVoice.ts";
 import { VoicePlayer } from "../src/voice.ts";
 
 test("only addressed office speech becomes a message, and a name alone opens the next turn", () => {
@@ -141,4 +141,131 @@ test("near-end speech can pause the speaker and a stale hold cannot resume anoth
   assert.equal(player.ownsHold(next), true);
   player.discardReply();
   assert.equal(resumed, 2);
+});
+
+test("barge-in: an utterance while AMOS speaks or replies never needs the wake phrase", () => {
+  // Wake phrase is required only for non-barge-in, non-follow-up, addressed-only speech.
+  assert.equal(shouldRequireWakePhrase(true, false, false), true);
+  assert.equal(shouldRequireWakePhrase(true, true, false), false);
+  assert.equal(shouldRequireWakePhrase(true, false, true), false);
+  assert.equal(shouldRequireWakePhrase(false, false, false), false);
+
+  const snapshot = { startedAt: 5000, hold: { since: 5000 } as object | null,
+    responseId: "resp-1", heardIndex: 3, wasSpeakingOrReplying: true };
+
+  // Mid-speech barge-in without "Hey AMOS" resolves as an addressed message,
+  // interrupts playback, never releases the hold, and reports what was heard.
+  const mid = resolveBargeInInterruption({
+    snapshot, transcript: { heard: true, text: "Wait, check Friday instead" },
+    addressedOnly: true, followUpAllowed: false, stillReplying: true,
+  });
+  assert.equal(mid.kind, "action");
+  assert.deepEqual(mid.action, { kind: "message", text: "Wait, check Friday instead" });
+  assert.equal(mid.interrupt, true);
+  assert.equal(mid.releaseHold, false);
+  assert.equal(mid.discardResponseId, "resp-1");
+  assert.deepEqual(mid.playbackInterrupted, { response_id: "resp-1", through_index: 3 });
+  assert.equal(mid.cancelResponse, true);
+  // Once the reply is no longer in flight there is nothing left to cancel.
+  const done = resolveBargeInInterruption({
+    snapshot, transcript: { heard: true, text: "Wait, check Friday instead" },
+    addressedOnly: true, followUpAllowed: false, stillReplying: false,
+  });
+  assert.equal(done.cancelResponse, false);
+
+  // Barge-in voice commands interrupt too, but "stop" cancels the reply itself.
+  for (const [text, expected] of [
+    ["AMOS, stop listening.", { kind: "stop" }],
+    ["AMOS, open coding.", { kind: "coding" }],
+    ["AMOS, use Bella’s voice.", { kind: "voice", voice: "af_bella" }],
+  ] as const) {
+    const resolution = resolveBargeInInterruption({
+      snapshot, transcript: { heard: true, text },
+      addressedOnly: true, followUpAllowed: false, stillReplying: true,
+    });
+    assert.equal(resolution.kind, "action");
+    assert.deepEqual(resolution.action, expected);
+    assert.equal(resolution.interrupt, true);
+    assert.equal(resolution.releaseHold, false);
+  }
+  const stop = resolveBargeInInterruption({
+    snapshot, transcript: { heard: true, text: "AMOS, stop listening." },
+    addressedOnly: true, followUpAllowed: false, stillReplying: true,
+  });
+  assert.equal(stop.cancelResponse, false);
+});
+
+test("barge-in: empty or unintelligible audio resumes the held speech instead of interrupting", () => {
+  const snapshot = { startedAt: 5000, hold: { since: 5000 } as object | null,
+    responseId: "resp-1", heardIndex: 3, wasSpeakingOrReplying: true };
+  for (const transcript of [{ heard: false }, { heard: true }, { heard: true, text: "   " }, { text: undefined }] as const) {
+    const resolution = resolveBargeInInterruption({
+      snapshot, transcript, addressedOnly: true, followUpAllowed: false, stillReplying: true,
+    });
+    assert.equal(resolution.kind, "empty");
+    assert.equal(resolution.interrupt, false);
+    assert.equal(resolution.releaseHold, true);
+    assert.equal(resolution.discardResponseId, null);
+    assert.equal(resolution.playbackInterrupted, null);
+    assert.equal(resolution.cancelResponse, false);
+  }
+});
+
+test("barge-in: ignored background noise outside a barge-in resumes without interrupting", () => {
+  const snapshot = { startedAt: 5000, hold: null, responseId: null, heardIndex: 0, wasSpeakingOrReplying: false };
+  const resolution = resolveBargeInInterruption({
+    snapshot, transcript: { heard: true, text: "um the thing" },
+    addressedOnly: true, followUpAllowed: false, stillReplying: false,
+  });
+  assert.equal(resolution.kind, "ignore");
+  assert.deepEqual(resolution.action, { kind: "ignore" });
+  assert.equal(resolution.interrupt, false);
+  assert.equal(resolution.releaseHold, true);
+  assert.equal(resolution.discardResponseId, null);
+  assert.equal(resolution.cancelResponse, false);
+});
+
+test("discardReply(responseId) drops late frames and makes the captured hold a no-op", () => {
+  let paused = 0;
+  let resumed = 0;
+  let now = 0;
+  const scheduled: number[] = [];
+  class Audio {
+    state = "running";
+    outputLatency = 0;
+    baseLatency = 0;
+    get currentTime() { return now; }
+    createAnalyser() { return { connect() {} }; }
+    createBuffer() { return { duration: 0.1, copyToChannel() {} }; }
+    createBufferSource() {
+      const source = { start(at: number) { scheduled.push(at); }, stop() {}, connect() {} };
+      return source;
+    }
+    suspend() { this.state = "suspended"; paused += 1; return Promise.resolve(); }
+    resume() { this.state = "running"; resumed += 1; return Promise.resolve(); }
+  }
+  const original = Object.getOwnPropertyDescriptor(globalThis, "AudioContext");
+  Object.defineProperty(globalThis, "AudioContext", { configurable: true, value: Audio });
+  const player = new VoicePlayer();
+  const first = { response_id: "first", generation: 1, index: 0, pcm: "AAA=" };
+  player.play(first);
+  const hold = player.holdForSpeech();
+  assert.ok(hold);
+  assert.equal(paused, 1);
+  player.discardReply("first");
+  // The discarded reply's queued audio stopped and the suspended clock was released.
+  assert.equal(resumed, 1);
+  // Late frames for the discarded reply never schedule sound...
+  player.play({ ...first, index: 1 });
+  assert.equal(scheduled.length, 1);
+  // ...and releasing the captured hold afterwards cannot resurrect discarded speech.
+  now += 500;
+  player.releaseSpeech(hold);
+  assert.equal(resumed, 1);
+  assert.equal(player.speaking(), false);
+  // A fresh reply still plays normally.
+  player.play({ response_id: "next", generation: 2, index: 0, pcm: "AAA=" });
+  assert.equal(scheduled.length, 2);
+  if (original) Object.defineProperty(globalThis, "AudioContext", original);
+  else Reflect.deleteProperty(globalThis, "AudioContext");
 });

@@ -1,18 +1,22 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { Markdown } from "./Markdown";
 import { Coding } from "./Coding";
 import { hostedRestore } from "./hosted";
-import { voices, VoiceFollowUp, speechAction, type Voice } from "./officeVoice";
+import { voices, VoiceFollowUp, resolveBargeInInterruption, type BargeInSnapshot, type Voice } from "./officeVoice";
 import { VoicePlayer, type AudioFrame } from "./voice";
 import { Listener, type ListenState } from "./listen";
 import { SharedThread } from "./SharedThread";
 import {
   formatConversationHeader,
+  hasStreamingReplyText,
   isCodingStreamFallbackError,
+  pendingLiveConversationItems,
+  prunePersistedLiveItems,
   resolveCompanyDisplayName,
+  type SharedEvent,
   type SharedSession,
   type StartConversationReply,
   type TenantOption,
@@ -21,8 +25,8 @@ import { listMicrophones, matchMicrophone, savedMicrophone, type Microphone } fr
 import "./App.css";
 
 type Item =
-  | { kind: "me"; key: string; text: string }
-  | { kind: "reply"; key: string; text: string; status?: string }
+  | { kind: "me"; key: string; text: string; priorSharedIds?: ReadonlySet<string> }
+  | { kind: "reply"; key: string; text: string; status?: string; priorSharedIds?: ReadonlySet<string> }
   | { kind: "activity"; key: string; label: string; status?: string }
   | { kind: "approval"; key: string; sentence: string; state: "open" | "deciding" | "done"; outcome?: string }
   | { kind: "question"; key: string; question: string; options: string[]; answered?: string }
@@ -110,9 +114,13 @@ export default function App() {
   const [items, setItems] = useState<Item[]>([]);
   const [draft, setDraft] = useState("");
   const [replying, setReplying] = useState(false);
+  const replyingRef = useRef(false);
+  const activeResponseIdRef = useRef<string | null>(null);
   const [audioPlaying, setAudioPlaying] = useState(false);
   const [player] = useState(() => new VoicePlayer(setAudioPlaying));
-  const speechHold = useRef<object | null>(null);
+  const speechSnapshot = useRef<BargeInSnapshot | null>(null);
+  const sharedEventIdsRef = useRef<ReadonlySet<string>>(new Set());
+  const [sharedMessages, setSharedMessages] = useState<SharedEvent[]>([]);
   const seen = useRef(new Set<number>());
   const bottom = useRef<HTMLDivElement>(null);
   const [microphone, setMicrophone] = useState(() => savedMicrophone(localStorage.getItem(microphoneKey)));
@@ -146,7 +154,8 @@ export default function App() {
     activeSession.current = "";
     sessionRevision.current++;
     setCodingDraft(""); setCodingOpened(false); setCodingStreamPending(false); setAudioOpen(false); setView("conversation");
-    setReplying(false);
+    setReplying(false); replyingRef.current = false; activeResponseIdRef.current = null;
+    setSharedMessages([]); sharedEventIdsRef.current = new Set();
     micEpoch.current++; pendingTalk.current = false; setTranscribing(false);
     listener.current?.stop(); player.stop();
     setShared(null); setTenants([]); setActiveTenantId(""); setActiveTenantName("");
@@ -156,6 +165,31 @@ export default function App() {
 
   const diag = useCallback((line: string) => void invoke("log_line", { line }).catch(() => undefined), []);
   const add = useCallback((item: Item) => setItems((all) => [...all, item]), []);
+  const handleSharedMessages = useCallback((messages: SharedEvent[]) => {
+    // Accumulate seen event ids instead of overwriting: when the window is
+    // minimized/hidden, SharedThread may emit an empty list, and wiping the
+    // Set would let a repeated turn ("Yes") spoken while hidden match an old
+    // persisted event and be pruned prematurely. Session switches and revoke
+    // reset sharedEventIdsRef.current = new Set() explicitly.
+    sharedEventIdsRef.current = new Set([
+      ...sharedEventIdsRef.current,
+      ...messages.map(message => message.event_id),
+    ]);
+    setSharedMessages((previous) => {
+      if (previous.length === messages.length
+        && previous.every((message, index) => message.event_id === messages[index].event_id
+          && message.kind === messages[index].kind
+          && message.text === messages[index].text)) {
+        return previous; // Avoid redundant re-renders on identical 2.5s polls.
+      }
+      return messages;
+    });
+    // Prune local optimistic items SharedThread has already persisted so they
+    // never render twice. The helper returns the identical array reference
+    // when nothing is pruned, so unchanged 2.5s polls do not retrigger the
+    // scroll-to-bottom effect while the user is scrolled up.
+    setItems((all) => prunePersistedLiveItems(all, messages));
+  }, []);
   const update = useCallback(
     (key: string, change: (item: Item) => Item) =>
       setItems((all) => all.map((item) => (item.key === key ? change(item) : item))),
@@ -177,15 +211,16 @@ export default function App() {
       switch (event.type) {
         case "response.begin":
           followUps.current.beginReply(p.response_id);
-          setReplying(true);
-          add({ kind: "reply", key: p.response_id, text: "" });
+          setReplying(true); replyingRef.current = true; activeResponseIdRef.current = p.response_id;
+          add({ kind: "reply", key: p.response_id, text: "", priorSharedIds: sharedEventIdsRef.current });
           break;
         case "response.text.delta":
           update(p.response_id, (item) => (item.kind === "reply" ? { ...item, text: item.text + p.text } : item));
           break;
         case "response.done":
           if (!speakRef.current && p.status === "completed") followUps.current.finishReply(p.response_id, performance.now());
-          setReplying(false);
+          setReplying(false); replyingRef.current = false;
+          if (activeResponseIdRef.current === p.response_id) activeResponseIdRef.current = null;
           update(p.response_id, (item) => (item.kind === "reply" ? { ...item, status: p.status } : item));
           break;
         case "response.audio":
@@ -283,6 +318,7 @@ export default function App() {
     recordCursor(0);
     setStream(kind);
     setDraft(""); setShared(null); setItems([]);
+    setSharedMessages([]); sharedEventIdsRef.current = new Set();
     if (signedIn !== null) return;
     setBusy(true);
     setError(null);
@@ -348,6 +384,7 @@ export default function App() {
       recordCursor(0);
       setShared(null);
       setItems([]);
+      setSharedMessages([]); sharedEventIdsRef.current = new Set();
       await startConversation(model, true);
     } catch (e) {
       setError(String(e));
@@ -368,7 +405,9 @@ export default function App() {
       activeSession.current = "";
       player.resetSession();
       seen.current = new Set();
-      setItems([]); setShared(null); setReplying(false); setConnection("connecting");
+      setItems([]); setShared(null); setReplying(false); replyingRef.current = false; activeResponseIdRef.current = null;
+      setSharedMessages([]); sharedEventIdsRef.current = new Set();
+      setConnection("connecting");
       const session = await invoke<StartConversationReply>("start_conversation", {
         model: chosen,
         speak,
@@ -447,25 +486,45 @@ export default function App() {
   }
 
   // Talking over the reply: stop it here and say how much was heard.
-  const interruptPlayback = useCallback(async () => {
-    if (!player.speaking()) return;
-    const heard = player.heardIndex();
-    player.discardReply();
-    await invoke("send_event", {
-      kind: "playback.interrupted", expectedSession: activeSession.current,
-      payload: { response_id: player.responseId, through_index: heard },
-    }).catch(() => undefined);
-  }, [player]);
+  // A barge-in target comes from the snapshot taken at speech onset, so the
+  // playhead is never re-inspected 1-2s later after transcribe_clip.
+  const interruptPlayback = useCallback(async (target?: {
+    responseId: string | null;
+    heardIndex: number;
+    cancelResponse?: boolean;
+    expectedSession?: string;
+  }) => {
+    if (!target) {
+      if (!player.speaking()) return;
+      target = { responseId: player.responseId, heardIndex: player.heardIndex() };
+    }
+    player.discardReply(target.responseId);
+    if (target.responseId) {
+      update(target.responseId, item => item.kind === "reply" && item.status === undefined
+        ? { ...item, status: "interrupted" } : item);
+      await invoke("send_event", {
+        kind: "playback.interrupted",
+        expectedSession: target.expectedSession ?? activeSession.current,
+        payload: { response_id: target.responseId, through_index: target.heardIndex },
+      }).catch(() => undefined);
+    }
+    if (target.cancelResponse) {
+      await invoke("send_event", {
+        kind: "response.cancel", payload: {},
+        expectedSession: target.expectedSession ?? activeSession.current,
+      }).catch(() => undefined);
+    }
+  }, [player, update]);
 
   const sendSpoken = useCallback((pcm: Uint8Array) => {
-    const hold = speechHold.current;
-    speechHold.current = null;
+    const snapshot = speechSnapshot.current ?? { startedAt: 0, hold: null, responseId: null, heardIndex: 0, wasSpeakingOrReplying: false };
+    speechSnapshot.current = null;
     const session = activeSession.current;
     const epoch = micEpoch.current;
     const onlyAddressed = addressedRef.current;
-    const startedAt = speechStartedAt.current;
+    const startedAt = snapshot.startedAt || speechStartedAt.current;
     if (queuedClips.current >= 3) {
-      player.releaseSpeech(hold);
+      player.releaseSpeech(snapshot.hold);
       setError("Voice input is catching up. Please repeat that last phrase.");
       return;
     }
@@ -474,6 +533,9 @@ export default function App() {
     // Process clips in speaking order, including a stop command before the
     // next clip. Never deliver an old transcript into a new conversation.
     clipQueue.current = clipQueue.current.then(async () => {
+      // Only release the suspended AudioContext for false starts and noise
+      // that did NOT interrupt a reply; a barge-in keeps it discarded.
+      let shouldReleaseHold = true;
       try {
         if (!current()) return;
         const followUp = followUps.current.allows(startedAt);
@@ -484,19 +546,30 @@ export default function App() {
         const out = await invoke<{ heard: boolean; text?: string }>("transcribe_clip", pcm,
           { headers: { "x-amos-session": session } });
         if (!current()) return;
-        if (!out.heard || !out.text) {
+        const resolution = resolveBargeInInterruption({
+          snapshot, transcript: out, addressedOnly: onlyAddressed, followUpAllowed: followUp,
+          stillReplying: replyingRef.current,
+        });
+        if (resolution.kind === "empty") {
           diag("mic: no words recognized");
           setMicFeedback("No words recognized. Try again or check your microphone.");
           return;
         }
-        const action = speechAction(out.text, onlyAddressed && !followUp);
-        if (action.kind !== "ignore" && player.ownsHold(hold)) await interruptPlayback();
+        if (resolution.kind === "ignore") {
+          diag("mic: wake phrase not recognized");
+          setMicFeedback("Speech detected. Say “Hey Amos” first or turn off the wake phrase.");
+          return;
+        }
+        if (resolution.interrupt) {
+          shouldReleaseHold = false;
+          await interruptPlayback({
+            responseId: resolution.discardResponseId, heardIndex: snapshot.heardIndex,
+            cancelResponse: resolution.cancelResponse, expectedSession: session,
+          });
+        }
         if (!current()) return;
+        const action = resolution.action!;
         switch (action.kind) {
-          case "ignore":
-            diag("mic: wake phrase not recognized");
-            setMicFeedback("Speech detected. Say “Hey Amos” first or turn off the wake phrase.");
-            return;
           case "wake":
             followUps.current.openAfterCue(startedAt, performance.now());
             if (speechStartedAt.current === startedAt) player.cue();
@@ -523,15 +596,16 @@ export default function App() {
             if (onlyAddressed) followUps.current.expectReply();
             await invoke("send_event", { kind: "message.send", payload: { text: action.text }, expectedSession: session });
             diag("mic: message sent");
-            if (current()) add({ kind: "me", key: crypto.randomUUID(), text: action.text });
+            if (current()) add({ kind: "me", key: crypto.randomUUID(), text: action.text, priorSharedIds: sharedEventIdsRef.current });
         }
       } catch (e) {
+        shouldReleaseHold = true;
         if (current()) {
           micEpoch.current++; setTranscribing(false); listener.current?.stop();
           setError("Voice input stopped: " + String(e));
         }
       } finally {
-        player.releaseSpeech(hold);
+        if (shouldReleaseHold) player.releaseSpeech(snapshot.hold);
         queuedClips.current--;
         if (current()) setTranscribing(false);
       }
@@ -542,10 +616,26 @@ export default function App() {
     listener.current = new Listener({
       requestPermission: () => invoke("request_microphone"),
       onSpeechStart: () => {
-        speechStartedAt.current = performance.now();
-        speechHold.current = player.holdForSpeech();
+        // Snapshot the barge-in context NOW, while AMOS is speaking or the
+        // reply is streaming, so a 1-2s-later transcript can still discard
+        // exactly the reply (and the playhead) that was heard at speech onset.
+        const wasSpeaking = player.speaking();
+        const wasReplying = replyingRef.current;
+        speechSnapshot.current = {
+          startedAt: performance.now(),
+          hold: player.holdForSpeech(),
+          responseId: wasSpeaking ? player.responseId : (wasReplying ? activeResponseIdRef.current : null),
+          heardIndex: wasSpeaking ? player.heardIndex() : 0,
+          wasSpeakingOrReplying: wasSpeaking || wasReplying,
+        };
+        // Keep the wake-cue bookkeeping in sync: "Hey AMOS" chimes exactly once
+        // per utterance onset.
+        speechStartedAt.current = speechSnapshot.current.startedAt;
       },
-      onDiscard: () => player.releaseSpeech(speechHold.current),
+      onDiscard: () => {
+        player.releaseSpeech(speechSnapshot.current?.hold ?? null);
+        speechSnapshot.current = null;
+      },
       onInput: setActiveInput,
       onClip: (pcm) => void sendSpoken(pcm),
       onState: (state) => {
@@ -660,7 +750,7 @@ export default function App() {
     followUps.current.reset();
     player.unlock();
     await interruptPlayback();
-    add({ kind: "me", key: `me-${Date.now()}`, text: trimmed });
+    add({ kind: "me", key: `me-${Date.now()}`, text: trimmed, priorSharedIds: sharedEventIdsRef.current });
     await invoke("send_event", { kind: "message.send", expectedSession: session, payload: { text: trimmed } });
   }
 
@@ -954,14 +1044,22 @@ export default function App() {
     return <span className="conn-pill conn-idle"><span className="conn-dot" />Offline</span>;
   })();
 
+  const visibleItems = useMemo(
+    () => pendingLiveConversationItems(items, sharedMessages, Boolean(shared)),
+    [items, sharedMessages, shared],
+  );
+  const streamingReplyVisible = hasStreamingReplyText(visibleItems);
+
   const conversationLog = (
       <section className="log" aria-live="polite">
-        {shared && <SharedThread key={shared.session_id} session={shared} onCursor={recordCursor} onRevoked={revoke} />}
-        {shared && replying && (
-          <div className="thinking-indicator" role="status">
-            <span className="thinking-dot" />
-            <span>AMOS is replying…</span>
-          </div>
+        {shared && (
+          <SharedThread
+            key={shared.session_id}
+            session={shared}
+            onCursor={recordCursor}
+            onRevoked={revoke}
+            onMessages={handleSharedMessages}
+          />
         )}
         {items.length === 0 && !shared && (
           <div className="empty">
@@ -978,7 +1076,7 @@ export default function App() {
             {!live && !busy && <button onClick={() => void startConversation()}>Try again</button>}
           </div>
         )}
-        {items.filter(item => !shared || (item.kind !== "reply" && item.kind !== "me")).map((item) => {
+        {visibleItems.map((item) => {
           switch (item.kind) {
             case "me":
               return <p key={item.key} className="me">{item.text}</p>;
@@ -1090,6 +1188,12 @@ export default function App() {
               return <p key={item.key} className={item.error ? "note-banner error" : "meta status-line"}>{item.text}</p>;
           }
         })}
+        {shared && replying && !streamingReplyVisible && (
+          <div className="thinking-indicator" role="status">
+            <span className="thinking-dot" />
+            <span>AMOS is replying…</span>
+          </div>
+        )}
         <div ref={bottom} />
       </section>
   );
