@@ -3,8 +3,9 @@ import { Markdown } from "./Markdown";
 import { invoke } from "@tauri-apps/api/core";
 import { catchUp, emptyJournal, visibleMessages, type EventPage, type SharedJob, type SharedSession } from "./shared";
 
-export function SharedThread({session, onRevoked, onCursor}: {
+export function SharedThread({session, onRevoked, onCursor, onMessages}: {
   session: SharedSession; onRevoked: () => void; onCursor: (cursor: number) => void;
+  onMessages?: (messages: ReturnType<typeof visibleMessages>) => void;
 }) {
   const [journal, setJournal] = useState(emptyJournal);
   const [jobs, setJobs] = useState<SharedJob[]>([]);
@@ -33,29 +34,34 @@ export function SharedThread({session, onRevoked, onCursor}: {
         onCursor(next.after);
         setStatus("");
         setReady(!document.hidden);
+        onMessages?.(!document.hidden ? visibleMessages(next) : []);
       } catch (error) {
         if (!live) return;
         if (/Sign-in unavailable|Membership unavailable/.test(String(error))) {
           live = false;
           setJournal(emptyJournal());
           setJobs([]);
+          onMessages?.([]);
           onRevoked();
         } else setStatus("Shared history could not refresh. " + String(error));
       } finally { fetching = false; }
     }
     function visibilityChanged() {
-      if (document.hidden) setReady(false);
-      else void refresh();
+      if (document.hidden) {
+        setReady(false);
+        onMessages?.([]);
+      } else void refresh();
     }
     void refresh();
     const timer = window.setInterval(refresh, 2500);
     document.addEventListener("visibilitychange", visibilityChanged);
     return () => {
       live = false;
+      onMessages?.([]);
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", visibilityChanged);
     };
-  }, [session, onRevoked, onCursor]);
+  }, [session, onRevoked, onCursor, onMessages]);
 
   async function forget(target: string) {
     setSaving(true);

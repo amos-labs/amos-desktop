@@ -234,9 +234,10 @@ export class VoicePlayer {
     tone.start(); tone.stop(end);
   }
 
-  discardReply(): void {
-    this.discarded = this.responseId;
-    this.stop();
+  discardReply(responseId?: string | null): void {
+    const target = responseId ?? this.responseId;
+    if (target) this.discarded = target;
+    if (!responseId || !this.responseId || this.responseId === responseId) this.stop();
   }
 
   resetSession(): void {
